@@ -1,21 +1,24 @@
 extern crate std;
 
-use super::{
-    Bar1FailureDiag, Bar1Invalidate, Bar1RootIo, VF_BAR1_BLOCK, VF_BIND_STATUS,
-    VF_MMU_FAULT_ADDR_HI, VF_MMU_FAULT_ADDR_LO, VF_MMU_FAULT_INFO, VF_MMU_FAULT_INST_HI,
-    VF_MMU_FAULT_INST_LO, VF_MMU_FAULT_STATUS, VF_MMU_INVALIDATE,
-};
+use super::{Bar1FailureDiag, Bar1Invalidate, Bar1RootIo};
 use crate::gpu::chip_arch::BootId;
-use crate::mmu::bar1_setup::{BAR1_BLOCK as PBUS_BAR1_BLOCK, BIND_STATUS as PBUS_BIND_STATUS};
 use core::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::vec::Vec;
 
 const ROOT: u64 = 0x2_f1ca_c000;
 const INSTANCE: u64 = 0x2_f1cb_0000;
-const BLOCK: u32 = VF_BAR1_BLOCK;
-const STATUS: u32 = VF_BIND_STATUS;
-const INVALIDATE: u32 = VF_MMU_INVALIDATE;
+const BLOCK: u32 = 0xb8_0f40;
+const STATUS: u32 = 0xb8_0f50;
+const INVALIDATE: u32 = 0xb8_30b0;
+const PBUS_BAR1_BLOCK: u32 = 0x1704;
+const PBUS_BIND_STATUS: u32 = 0x1710;
+const FAULT_ADDR_LO: u32 = 0xb8_3080;
+const FAULT_ADDR_HI: u32 = 0xb8_3084;
+const FAULT_INST_LO: u32 = 0xb8_3088;
+const FAULT_INST_HI: u32 = 0xb8_308c;
+const FAULT_INFO: u32 = 0xb8_3090;
+const FAULT_STATUS: u32 = 0xb8_3094;
 const BIND: u32 = 0x802f_1cb0;
 const OLD: u64 = 0x0123_4562;
 const NEW: u64 = 0x089a_bcd2;
@@ -43,6 +46,7 @@ enum Op {
     FlushFb,
     Flush,
     Check,
+    OnFailure,
 }
 
 use Op::*;
@@ -89,12 +93,12 @@ impl Bar1RootIo for Mock {
                 .unwrap_or(self.stuck_status),
             PBUS_BAR1_BLOCK => 0x802b_73c0,
             PBUS_BIND_STATUS => 0,
-            VF_MMU_FAULT_ADDR_LO => 0x0000_1001,
-            VF_MMU_FAULT_ADDR_HI => 0x0000_0002,
-            VF_MMU_FAULT_INST_LO => 0xb73c_0000,
-            VF_MMU_FAULT_INST_HI => 0x0000_0002,
-            VF_MMU_FAULT_INFO => 0x8000_0105,
-            VF_MMU_FAULT_STATUS => 0x8000_0001,
+            FAULT_ADDR_LO => 0x0000_1001,
+            FAULT_ADDR_HI => 0x0000_0002,
+            FAULT_INST_LO => 0xb73c_0000,
+            FAULT_INST_HI => 0x0000_0002,
+            FAULT_INFO => 0x8000_0105,
+            FAULT_STATUS => 0x8000_0001,
             _ => 0,
         };
         self.log(Read(reg, value));
@@ -277,15 +281,26 @@ fn turing_bar1_root_flushes_rebinds_and_invalidates() {
 fn turing_bar1_root_check_failure_rolls_back_with_flush_bind_and_invalidate() {
     let mut io = Mock::new(&[]);
     assert_eq!(
-        turing().replace_bar1_root(&mut io, ROOT, OLD, NEW, FB_LEN, |io| {
-            assert_eq!(io.root.get(), NEW);
-            assert_eq!(
-                rebind_and_invalidate_writes(io).last(),
-                Some(&(INVALIDATE, 0x8000_00c5))
-            );
-            io.log(Check);
-            Err(-5)
-        }),
+        turing().replace_bar1_root(
+            &mut io,
+            ROOT,
+            OLD,
+            NEW,
+            FB_LEN,
+            |io| {
+                assert_eq!(io.root.get(), NEW);
+                assert_eq!(
+                    rebind_and_invalidate_writes(io).last(),
+                    Some(&(INVALIDATE, 0x8000_00c5))
+                );
+                io.log(Check);
+                Err(-5)
+            },
+            |io| {
+                assert_eq!(io.root.get(), NEW);
+                io.log(OnFailure);
+            },
+        ),
         Err((-5, Ok(())))
     );
     assert_eq!(io.root.get(), OLD);
@@ -296,6 +311,19 @@ fn turing_bar1_root_check_failure_rolls_back_with_flush_bind_and_invalidate() {
             .filter(|op| matches!(op, FlushFb))
             .count(),
         2
+    );
+    assert_eq!(
+        io.trace
+            .borrow()
+            .iter()
+            .filter(|op| matches!(op, WriteRoot(..) | Check | OnFailure))
+            .collect::<Vec<_>>(),
+        [
+            &WriteRoot(ROOT, NEW),
+            &Check,
+            &OnFailure,
+            &WriteRoot(ROOT, OLD),
+        ]
     );
     assert_eq!(
         rebind_and_invalidate_writes(&io),
@@ -316,13 +344,32 @@ fn turing_bar1_root_check_failure_rolls_back_with_flush_bind_and_invalidate() {
 fn bar1_root_fb_flush_failure_skips_rebind_and_verify_and_rolls_back() {
     let mut io = Mock::new(&[]);
     io.flush_fb = RefCell::new([Err(-110), Ok(())].into());
+    let mut failed_root = None;
     assert_eq!(
-        turing().replace_bar1_root(&mut io, ROOT, OLD, NEW, FB_LEN, |_| panic!(
-            "flush_fb failed"
-        )),
+        turing().replace_bar1_root(
+            &mut io,
+            ROOT,
+            OLD,
+            NEW,
+            FB_LEN,
+            |_| panic!("flush_fb failed"),
+            |io| {
+                failed_root = Some(io.root.get());
+                io.log(OnFailure);
+            },
+        ),
         Err((-110, Ok(())))
     );
+    assert_eq!(failed_root, Some(NEW));
     assert_eq!(io.root.get(), OLD);
+    assert_eq!(
+        io.trace
+            .borrow()
+            .iter()
+            .filter(|op| matches!(op, WriteRoot(..) | OnFailure))
+            .collect::<Vec<_>>(),
+        [&WriteRoot(ROOT, NEW), &OnFailure, &WriteRoot(ROOT, OLD)]
+    );
     assert_eq!(
         rebind_and_invalidate_writes(&io),
         [
@@ -335,13 +382,32 @@ fn bar1_root_fb_flush_failure_skips_rebind_and_verify_and_rolls_back() {
 
     let mut io = Mock::new(&[]);
     io.flush_fb = RefCell::new([Err(-110), Err(-110)].into());
+    let mut failed_root = None;
     assert_eq!(
-        turing().replace_bar1_root(&mut io, ROOT, OLD, NEW, FB_LEN, |_| panic!(
-            "flush_fb failed"
-        )),
+        turing().replace_bar1_root(
+            &mut io,
+            ROOT,
+            OLD,
+            NEW,
+            FB_LEN,
+            |_| panic!("flush_fb failed"),
+            |io| {
+                failed_root = Some(io.root.get());
+                io.log(OnFailure);
+            },
+        ),
         Err((-110, Err(-110)))
     );
+    assert_eq!(failed_root, Some(NEW));
     assert_eq!(io.root.get(), OLD);
+    assert_eq!(
+        io.trace
+            .borrow()
+            .iter()
+            .filter(|op| matches!(op, WriteRoot(..) | OnFailure))
+            .collect::<Vec<_>>(),
+        [&WriteRoot(ROOT, NEW), &OnFailure, &WriteRoot(ROOT, OLD)]
+    );
     assert!(rebind_and_invalidate_writes(&io).is_empty());
 }
 
@@ -367,15 +433,26 @@ fn all_pdbs_bar1_root_flushes_fb_and_invalidates_without_rebinding() {
 fn ga102_bar1_root_check_failure_rolls_back_with_a_second_bind_and_invalidate() {
     let mut io = Mock::new(&[]);
     assert_eq!(
-        ga102().replace_bar1_root(&mut io, ROOT, OLD, NEW, FB_LEN, |io| {
-            assert_eq!(io.root.get(), NEW);
-            assert_eq!(
-                rebind_and_invalidate_writes(io).last(),
-                Some(&(INVALIDATE, AMPERE_TRIGGER))
-            );
-            io.log(Check);
-            Err(-5)
-        }),
+        ga102().replace_bar1_root(
+            &mut io,
+            ROOT,
+            OLD,
+            NEW,
+            FB_LEN,
+            |io| {
+                assert_eq!(io.root.get(), NEW);
+                assert_eq!(
+                    rebind_and_invalidate_writes(io).last(),
+                    Some(&(INVALIDATE, AMPERE_TRIGGER))
+                );
+                io.log(Check);
+                Err(-5)
+            },
+            |io| {
+                assert_eq!(io.root.get(), NEW);
+                io.log(OnFailure);
+            },
+        ),
         Err((-5, Ok(())))
     );
     assert_eq!(io.root.get(), OLD);
@@ -396,9 +473,14 @@ fn ga102_bar1_root_check_failure_rolls_back_with_a_second_bind_and_invalidate() 
         io.trace
             .borrow()
             .iter()
-            .filter(|op| matches!(op, WriteRoot(..) | Check))
+            .filter(|op| matches!(op, WriteRoot(..) | Check | OnFailure))
             .collect::<Vec<_>>(),
-        [&WriteRoot(ROOT, NEW), &Check, &WriteRoot(ROOT, OLD)]
+        [
+            &WriteRoot(ROOT, NEW),
+            &Check,
+            &OnFailure,
+            &WriteRoot(ROOT, OLD),
+        ]
     );
 }
 
@@ -407,12 +489,26 @@ fn ga102_bar1_root_readback_failure_skips_check_and_rolls_back() {
     let mut io = Mock::new(&[]);
     io.drop_new_write = true;
     assert_eq!(
-        ga102().replace_bar1_root(&mut io, ROOT, OLD, NEW, FB_LEN, |_| panic!(
-            "root readback failed"
-        )),
+        ga102().replace_bar1_root(
+            &mut io,
+            ROOT,
+            OLD,
+            NEW,
+            FB_LEN,
+            |_| panic!("root readback failed"),
+            |io| io.log(OnFailure),
+        ),
         Err((-5, Ok(())))
     );
     assert_eq!(io.root.get(), OLD);
+    assert_eq!(
+        io.trace
+            .borrow()
+            .iter()
+            .filter(|op| matches!(op, WriteRoot(..) | OnFailure))
+            .collect::<Vec<_>>(),
+        [&WriteRoot(ROOT, NEW), &OnFailure, &WriteRoot(ROOT, OLD)]
+    );
     assert_eq!(
         rebind_and_invalidate_writes(&io),
         [
@@ -428,12 +524,20 @@ fn ga102_bar1_root_readback_failure_skips_check_and_rolls_back() {
 fn ga102_bar1_root_bind_timeout_does_not_overwrite_pending_bind_on_rollback() {
     let mut io = Mock::new(&[0]);
     io.stuck_status = 2;
+    let mut failed_root = None;
     assert_eq!(
-        ga102().replace_bar1_root(&mut io, ROOT, OLD, NEW, FB_LEN, |_| panic!(
-            "bind timed out"
-        )),
+        ga102().replace_bar1_root(
+            &mut io,
+            ROOT,
+            OLD,
+            NEW,
+            FB_LEN,
+            |_| panic!("bind timed out"),
+            |io| failed_root = Some(io.root.get()),
+        ),
         Err((-110, Err(-110)))
     );
+    assert_eq!(failed_root, Some(NEW));
     assert_eq!(io.root.get(), OLD);
     assert_eq!(rebind_and_invalidate_writes(&io), [(BLOCK, BIND)]);
 }
@@ -494,17 +598,17 @@ fn bar1_failure_diag_reads_bind_and_vf_fault_regs_on_turing_and_ampere() {
         assert_eq!(
             *io.trace.borrow(),
             [
-                Read(VF_MMU_FAULT_STATUS, 0x8000_0001),
+                Read(FAULT_STATUS, 0x8000_0001),
                 Read(BLOCK, BIND),
                 Read(STATUS, 0x3),
                 Read(PBUS_BAR1_BLOCK, 0x802b_73c0),
                 Read(PBUS_BIND_STATUS, 0),
-                Read(VF_MMU_FAULT_STATUS, 0x8000_0001),
-                Read(VF_MMU_FAULT_INFO, 0x8000_0105),
-                Read(VF_MMU_FAULT_ADDR_LO, 0x0000_1001),
-                Read(VF_MMU_FAULT_ADDR_HI, 0x0000_0002),
-                Read(VF_MMU_FAULT_INST_LO, 0xb73c_0000),
-                Read(VF_MMU_FAULT_INST_HI, 0x0000_0002),
+                Read(FAULT_STATUS, 0x8000_0001),
+                Read(FAULT_INFO, 0x8000_0105),
+                Read(FAULT_ADDR_LO, 0x0000_1001),
+                Read(FAULT_ADDR_HI, 0x0000_0002),
+                Read(FAULT_INST_LO, 0xb73c_0000),
+                Read(FAULT_INST_HI, 0x0000_0002),
             ]
         );
     }
@@ -516,4 +620,56 @@ fn bar1_failure_diag_skips_all_pdbs_with_zero_reads() {
     assert_eq!(Bar1Invalidate::AllPdbs.read_pre_fault_status(&io), None);
     assert_eq!(Bar1Invalidate::AllPdbs.read_failure_diag(&io), None);
     assert!(io.trace.borrow().is_empty());
+}
+
+#[test]
+fn turing_bar1_root_bind_timeout_captures_diag_before_rollback_restores_root() {
+    let mut io = Mock::new(&[0, 2, 2, 2, 2, 2, 0, 0]);
+    let mut failed_root = None;
+    let mut failed_diag = None;
+    assert_eq!(
+        turing().replace_bar1_root(
+            &mut io,
+            ROOT,
+            OLD,
+            NEW,
+            FB_LEN,
+            |_| panic!("bind timed out"),
+            |io| {
+                failed_root = Some(io.root.get());
+                failed_diag = turing().read_failure_diag(io);
+                io.log(OnFailure);
+            },
+        ),
+        Err((-110, Ok(())))
+    );
+    assert_eq!(io.root.get(), OLD);
+    assert_eq!(failed_root, Some(NEW));
+    assert_eq!(failed_diag.map(|d| d.vf_bind_status), Some(2));
+    assert_eq!(
+        io.trace
+            .borrow()
+            .iter()
+            .filter(|op| matches!(op, WriteRoot(..) | OnFailure))
+            .collect::<Vec<_>>(),
+        [&WriteRoot(ROOT, NEW), &OnFailure, &WriteRoot(ROOT, OLD)]
+    );
+}
+
+#[test]
+fn turing_bar1_root_success_skips_on_failure() {
+    let mut io = Mock::new(&[]);
+    assert_eq!(
+        turing().replace_bar1_root(
+            &mut io,
+            ROOT,
+            OLD,
+            NEW,
+            FB_LEN,
+            |_| Ok(()),
+            |_| panic!("success must not invoke on_failure"),
+        ),
+        Ok(())
+    );
+    assert_eq!(io.root.get(), NEW);
 }

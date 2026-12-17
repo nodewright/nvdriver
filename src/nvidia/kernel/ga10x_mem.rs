@@ -982,19 +982,16 @@ pub(crate) fn bar1_identity(g: &mut Ga10xGpu) -> Result<(), i32> {
         unsafe { crate::rmapi_node::mark_bar1_static_ready(g.gpu_id, static_end) };
     }
     let pre_fault_status = kind.read_pre_fault_status(g);
-    let mut diag_logged = false;
-    let r = kind.replace_bar1_root(g, root, old, entry, fb_len, |g| {
-        let res = bar1_check(g, static_end);
-        if res.is_err() {
-            log_bar1_failure_diag(g, kind, pre_fault_status, top_pd_pa, root);
-            diag_logged = true;
-        }
-        res
-    });
+    let r = kind.replace_bar1_root(
+        g,
+        root,
+        old,
+        entry,
+        fb_len,
+        |g| bar1_check(g, static_end),
+        |g| log_bar1_failure_diag(g, kind, pre_fault_status, top_pd_pa, root),
+    );
     if let Err((e, rollback)) = r {
-        if !diag_logged {
-            log_bar1_failure_diag(g, kind, pre_fault_status, top_pd_pa, root);
-        }
         // without the invalidate the GPU may still walk these tables: then they stay allocated
         if rollback.is_ok() {
             g.mem.free(pd0, (n_pd0 as u64) << 12);

@@ -1177,6 +1177,7 @@ impl Bar1Invalidate {
     }
 
     /// Restore the old root if either installation or verification fails.
+    /// Run `on_failure` before rollback so diagnostics observe the failed state.
     /// Return the original error and the rollback result separately.
     pub fn replace_bar1_root<I: Bar1RootIo>(
         self,
@@ -1186,11 +1187,13 @@ impl Bar1Invalidate {
         new: u64,
         fb_len: u64,
         verify: impl FnOnce(&mut I) -> Bar1Result,
+        on_failure: impl FnOnce(&I),
     ) -> core::result::Result<(), (i32, Bar1Result)> {
         if let Err(e) = self
             .update_bar1_root(io, root, new, fb_len)
             .and_then(|()| verify(io))
         {
+            on_failure(io);
             return Err((e, self.update_bar1_root(io, root, old, fb_len)));
         }
         Ok(())
