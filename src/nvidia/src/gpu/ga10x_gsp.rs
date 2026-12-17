@@ -891,6 +891,15 @@ pub fn merge_hybrid_bar1_extents(
     chunk_idx == dyn_chunks.len() && chunk_off == 0
 }
 
+/// VF BAR1 bind and PRI MMU fault registers (`tu102/dev_vm.h`, base `0xb8_0000`).
+const VF_BAR1_BLOCK: u32 = 0xb8_0f40;
+const VF_BIND_STATUS: u32 = 0xb8_0f50;
+const VF_MMU_FAULT_ADDR_LO: u32 = 0xb8_3080;
+const VF_MMU_FAULT_ADDR_HI: u32 = 0xb8_3084;
+const VF_MMU_FAULT_INST_LO: u32 = 0xb8_3088;
+const VF_MMU_FAULT_INST_HI: u32 = 0xb8_308c;
+const VF_MMU_FAULT_INFO: u32 = 0xb8_3090;
+const VF_MMU_FAULT_STATUS: u32 = 0xb8_3094;
 pub const VF_MMU_INVALIDATE: u32 = 0xb8_30b0;
 
 #[derive(Clone, Copy)]
@@ -1098,8 +1107,9 @@ pub fn xal_fb_flush_wait(
 ///
 /// Turing uses [`VfTlbInvalidate::TuringBar1`]. GA10x (`ArchFamily::Ampere` with
 /// `implementation != 0`) uses [`VfTlbInvalidate::AmpereBar1`]. GA100 and every other
-/// family stay generic. The root write rebinds only for `Ampere`
-/// (`kbusBar1InstBlkBind_TU102`, 580.178.04: `_nv039291rm`).
+/// family stay generic. Every root write flushes FB before invalidating, and `Turing`
+/// and `Ampere` rebind the BAR1 instance block (`kbusBar1InstBlkVasUpdate_GM107`,
+/// `kbusBar1InstBlkBind_TU102`; 580.178.04: `_nv039291rm`, `gsp_tu10x.bin` 580.196.07).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bar1Invalidate {
@@ -1147,19 +1157,20 @@ impl Bar1Invalidate {
 
     fn update_bar1_root(
         self,
-        io: &impl Bar1RootIo,
+        io: &mut impl Bar1RootIo,
         root: u64,
         entry: u64,
         fb_len: u64,
     ) -> Bar1Result {
         io.write_root(root, entry);
-        // Drain the PRAMIN writes before rebinding or invalidating.
+        // Drain PRAMIN writes and flush FB/L2 before rebinding or invalidating.
         if self == Self::AllPdbs {
             let _ = io.read_fb32(root);
         } else if io.read_root(root) != entry {
             return Err(EIO);
         }
-        if matches!(self, Self::Ampere) {
+        io.flush_fb()?;
+        if matches!(self, Self::Turing | Self::Ampere) {
             rebind_bar1(io, root, fb_len)?;
         }
         self.issue(io, root)
@@ -1167,23 +1178,75 @@ impl Bar1Invalidate {
 
     /// Restore the old root if either installation or verification fails.
     /// Return the original error and the rollback result separately.
-    pub fn replace_bar1_root(
+    pub fn replace_bar1_root<I: Bar1RootIo>(
         self,
-        io: &impl Bar1RootIo,
+        io: &mut I,
         root: u64,
         old: u64,
         new: u64,
         fb_len: u64,
-        verify: impl FnOnce() -> Bar1Result,
+        verify: impl FnOnce(&mut I) -> Bar1Result,
     ) -> core::result::Result<(), (i32, Bar1Result)> {
         if let Err(e) = self
             .update_bar1_root(io, root, new, fb_len)
-            .and_then(|()| verify())
+            .and_then(|()| verify(io))
         {
             return Err((e, self.update_bar1_root(io, root, old, fb_len)));
         }
         Ok(())
     }
+
+    /// Reads the Turing / GA10x VF PRI MMU fault status before touching the BAR1 root.
+    pub fn read_pre_fault_status(self, io: &impl Bar1RootIo) -> Option<u32> {
+        match self {
+            Self::Turing | Self::Ampere => Some(io.read_reg(VF_MMU_FAULT_STATUS)),
+            Self::AllPdbs => None,
+        }
+    }
+
+    /// Captures BAR1 bind registers (`0xb80f40`/`0xb80f50`, `0x1704`/`0x1710`) and
+    /// VF PRI MMU fault state (`0xb83080..0xb83094`) when Turing or GA10x setup fails.
+    pub fn read_failure_diag(self, io: &impl Bar1RootIo) -> Option<Bar1FailureDiag> {
+        match self {
+            Self::Turing | Self::Ampere => {
+                use crate::mmu::bar1_setup::{BAR1_BLOCK, BIND_STATUS};
+                let vf_bar1_block = io.read_reg(VF_BAR1_BLOCK);
+                let vf_bind_status = io.read_reg(VF_BIND_STATUS);
+                let pbus_bar1_block = io.read_reg(BAR1_BLOCK);
+                let pbus_bind_status = io.read_reg(BIND_STATUS);
+                let fault_status = io.read_reg(VF_MMU_FAULT_STATUS);
+                let fault_info = io.read_reg(VF_MMU_FAULT_INFO);
+                let fault_lo = u64::from(io.read_reg(VF_MMU_FAULT_ADDR_LO));
+                let fault_hi = u64::from(io.read_reg(VF_MMU_FAULT_ADDR_HI));
+                let inst_lo = u64::from(io.read_reg(VF_MMU_FAULT_INST_LO));
+                let inst_hi = u64::from(io.read_reg(VF_MMU_FAULT_INST_HI));
+                Some(Bar1FailureDiag {
+                    vf_bar1_block,
+                    vf_bind_status,
+                    pbus_bar1_block,
+                    pbus_bind_status,
+                    fault_addr: (fault_hi << 32) | fault_lo,
+                    fault_inst: (inst_hi << 32) | inst_lo,
+                    fault_info,
+                    fault_status,
+                })
+            }
+            Self::AllPdbs => None,
+        }
+    }
+}
+
+/// Snapshot of BAR1 bind and VF PRI MMU fault registers captured on Turing / GA10x failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bar1FailureDiag {
+    pub vf_bar1_block: u32,
+    pub vf_bind_status: u32,
+    pub pbus_bar1_block: u32,
+    pub pbus_bind_status: u32,
+    pub fault_addr: u64,
+    pub fault_inst: u64,
+    pub fault_info: u32,
+    pub fault_status: u32,
 }
 
 const EIO: i32 = -5;
@@ -1191,8 +1254,7 @@ const ETIMEDOUT: i32 = -110;
 
 /// Re-fetch the enabled video-memory instance block, which must name this PDB.
 fn rebind_bar1(io: &impl Bar1RootIo, root: u64, fb_len: u64) -> Bar1Result {
-    const BLOCK: u32 = 0xb8_0f40;
-    let value = io.read_reg(BLOCK);
+    let value = io.read_reg(VF_BAR1_BLOCK);
     let block = u64::from(value & 0x0fff_ffff) << 12;
     if value >> 31 != 1 || (value >> 28) & 3 != 0 || block + 0x208 > fb_len {
         return Err(EIO);
@@ -1204,16 +1266,15 @@ fn rebind_bar1(io: &impl Bar1RootIo, root: u64, fb_len: u64) -> Bar1Result {
     }
     // A prior timed-out bind may still be pending when rollback gets here.
     wait_bind_idle(io)?;
-    io.write_reg(BLOCK, value);
+    io.write_reg(VF_BAR1_BLOCK, value);
     io.flush_writes();
     wait_bind_idle(io)
 }
 
 fn wait_bind_idle(io: &impl Bar1RootIo) -> Bar1Result {
-    const STATUS: u32 = 0xb8_0f50;
     let mut pri = false;
     let done = io.poll_bind(|| {
-        let status = io.read_reg(STATUS);
+        let status = io.read_reg(VF_BIND_STATUS);
         pri = crate::gpu::gr_golden::is_pri_error(status);
         pri || status & 3 == 0
     });
@@ -1232,6 +1293,8 @@ pub trait Bar1RootIo {
     fn write_reg(&self, reg: u32, value: u32);
     /// `osFlushCpuWriteCombineBuffer` after the instance-block write.
     fn flush_writes(&self);
+    /// Architecture-matched FB / sysmembar flush before rebinding or invalidating.
+    fn flush_fb(&mut self) -> Bar1Result;
     fn read_fb32(&self, addr: u64) -> u32;
     fn read_root(&self, addr: u64) -> u64;
     fn write_root(&self, addr: u64, entry: u64);
