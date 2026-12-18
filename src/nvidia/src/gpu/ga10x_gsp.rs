@@ -983,34 +983,42 @@ const fn is_legacy_flush_pri_error(word: u32) -> bool {
 
 /// Waits for an FB flush started by writing 1 to [`UFLUSH_FB_FLUSH`]: [`FB_FLUSH_FAST_READS`] reads without the
 /// clock, then up to [`FB_FLUSH_TIMEOUT_US`] with `pause` between reads. The second loop is the kernel's
-/// `poll_busy`, taken here so host tests can drive the clock. Returns `false` if the flush is still busy
-/// or if `NV_UFLUSH_FB_FLUSH` returns a PRI error word (`0xbad0_0000..=0xbadf_ffff`).
+/// `poll_busy`, taken here so host tests can drive the clock. Returns `Ok(())` once idle, `Err(EIO)` if
+/// `NV_UFLUSH_FB_FLUSH` returns a PRI error word (`0xbad0_0000..=0xbadf_ffff`), or `Err(ETIMEDOUT)` if
+/// the flush stays busy (including `u32::MAX`) past the deadline.
 pub fn fb_flush_wait(
     mut read: impl FnMut() -> u32,
     mut now_ns: impl FnMut() -> u64,
     mut pause: impl FnMut(),
-) -> bool {
+) -> Bar1Result {
     for _ in 0..FB_FLUSH_FAST_READS {
         let v = read();
         if is_legacy_flush_pri_error(v) {
-            return false;
+            return Err(EIO);
         }
         if v & FB_FLUSH_BUSY == 0 {
-            return true;
+            return Ok(());
         }
     }
     let end = now_ns() + FB_FLUSH_TIMEOUT_US * 1000;
     loop {
         let v = read();
         if is_legacy_flush_pri_error(v) {
-            return false;
+            return Err(EIO);
         }
         if v & FB_FLUSH_BUSY == 0 {
-            return true;
+            return Ok(());
         }
         if now_ns() > end {
             let v = read();
-            return !is_legacy_flush_pri_error(v) && (v & FB_FLUSH_BUSY) == 0;
+            if is_legacy_flush_pri_error(v) {
+                return Err(EIO);
+            }
+            return if v & FB_FLUSH_BUSY == 0 {
+                Ok(())
+            } else {
+                Err(ETIMEDOUT)
+            };
         }
         pause();
     }
@@ -4243,8 +4251,8 @@ mod tests {
     use std::vec::Vec;
 
     /// Runs [`fb_flush_wait`] against a flush that reads `busy` for `busy_reads` reads (`u64::MAX`: never completes),
-    /// with a clock that `pause` advances by 1 us. Returns (completed, reads, elapsed ns).
-    fn run_fb_flush_wait(busy_reads: u64, busy: u32) -> (bool, u64, u64) {
+    /// with a clock that `pause` advances by 1 us. Returns (result, reads, elapsed ns).
+    fn run_fb_flush_wait(busy_reads: u64, busy: u32) -> (Bar1Result, u64, u64) {
         use core::cell::Cell;
         let (reads, now) = (Cell::new(0u64), Cell::new(1_000_000u64));
         let done = fb_flush_wait(
@@ -4301,24 +4309,24 @@ mod tests {
 
     #[test]
     fn fb_flush_wait_idle_completes_on_first_read() {
-        assert_eq!(run_fb_flush_wait(0, 0b01), (true, 1, 0));
+        assert_eq!(run_fb_flush_wait(0, 0b01), (Ok(()), 1, 0));
     }
 
     #[test]
     fn fb_flush_wait_outlasting_the_fast_reads_still_completes() {
         let n = u64::from(FB_FLUSH_FAST_READS);
-        assert_eq!(run_fb_flush_wait(n, 0b01), (true, n + 1, 0));
+        assert_eq!(run_fb_flush_wait(n, 0b01), (Ok(()), n + 1, 0));
         // About 5 ms busy completes inside the time bound.
         assert_eq!(
             run_fb_flush_wait(n + 5000, 0b01),
-            (true, n + 5001, 5_000_000)
+            (Ok(()), n + 5001, 5_000_000)
         );
     }
 
     #[test]
     fn fb_flush_wait_stuck_times_out_after_the_time_bound() {
         let (done, reads, elapsed) = run_fb_flush_wait(u64::MAX, 0b01);
-        assert!(!done);
+        assert_eq!(done, Err(ETIMEDOUT));
         assert!(elapsed > FB_FLUSH_TIMEOUT_US * 1000);
         assert!(elapsed <= FB_FLUSH_TIMEOUT_US * 1000 + 1000);
         assert!(reads > u64::from(FB_FLUSH_FAST_READS) + FB_FLUSH_TIMEOUT_US);
@@ -4326,16 +4334,49 @@ mod tests {
 
     #[test]
     fn fb_flush_wait_treats_bit1_as_busy() {
-        assert_eq!(run_fb_flush_wait(2, 0b10), (true, 3, 0));
+        assert_eq!(run_fb_flush_wait(2, 0b10), (Ok(()), 3, 0));
     }
 
     #[test]
     fn fb_flush_wait_rejects_pri_error_words_and_keeps_all_ones_busy() {
-        assert_eq!(run_fb_flush_wait(u64::MAX, 0xbadf_5040), (false, 1, 0));
-        assert_eq!(run_fb_flush_wait(u64::MAX, 0xbadf_0000), (false, 1, 0));
-        assert_eq!(run_fb_flush_wait(2, u32::MAX), (true, 3, 0));
+        use core::cell::Cell;
+        assert_eq!(run_fb_flush_wait(u64::MAX, 0xbadf_5040), (Err(EIO), 1, 0));
+        assert_eq!(run_fb_flush_wait(u64::MAX, 0xbadf_0000), (Err(EIO), 1, 0));
+        // Timed-loop PRI rejection returns EIO immediately after fast reads.
+        let n = u64::from(FB_FLUSH_FAST_READS);
+        let reads = Cell::new(0u64);
+        let now = Cell::new(1_000_000u64);
+        let timed_pri = fb_flush_wait(
+            || {
+                reads.set(reads.get() + 1);
+                if reads.get() > n {
+                    0xbadf_5040
+                } else {
+                    0b01
+                }
+            },
+            || now.get(),
+            || now.set(now.get() + 1000),
+        );
+        assert_eq!((timed_pri, reads.get()), (Err(EIO), n + 1));
+        // Final post-deadline sample PRI rejection also returns EIO.
+        let now = Cell::new(1_000_000u64);
+        let deadline_pri = fb_flush_wait(
+            || {
+                if now.get() - 1_000_000 > FB_FLUSH_TIMEOUT_US * 1000 {
+                    0xbadf_5040
+                } else {
+                    0b01
+                }
+            },
+            || now.get(),
+            || now.set(now.get() + 1000),
+        );
+        assert_eq!(deadline_pri, Err(EIO));
+        // Transient and persistent u32::MAX stay busy and time out with ETIMEDOUT.
+        assert_eq!(run_fb_flush_wait(2, u32::MAX), (Ok(()), 3, 0));
         let (done, _, elapsed) = run_fb_flush_wait(u64::MAX, u32::MAX);
-        assert!(!done);
+        assert_eq!(done, Err(ETIMEDOUT));
         assert!(elapsed > FB_FLUSH_TIMEOUT_US * 1000);
     }
 

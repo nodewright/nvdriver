@@ -394,15 +394,19 @@ impl Ga10xMem {
     /// must call [`crate::ga10x::Ga10x::fb_flush`] and fail closed here with `EOPNOTSUPP`.
     pub fn fb_flush(&self) -> Result<(), i32> {
         self.drain_bar1_wc();
-        let ok = match self.flush_mode {
+        match self.flush_mode {
             fw::SysmembarFlush::XalUflush => {
                 let start = self.regs.rd(fw::XAL_UFLUSH_FB_FLUSH);
-                fw::xal_fb_flush_wait(
+                if fw::xal_fb_flush_wait(
                     start,
                     || self.regs.rd(fw::XAL_UFLUSH_FB_FLUSH_COMPLETED),
                     crate::ga10x_gsp::now_ns,
                     || crate::ga10x_gsp::busy_us(1),
-                )
+                ) {
+                    Ok(())
+                } else {
+                    Err(ETIMEDOUT)
+                }
             }
             fw::SysmembarFlush::LegacyUflush => {
                 self.regs.wr(fw::UFLUSH_FB_FLUSH, 1);
@@ -412,9 +416,8 @@ impl Ga10xMem {
                     || crate::ga10x_gsp::busy_us(1),
                 )
             }
-            fw::SysmembarFlush::GspControl => return Err(-95), // -EOPNOTSUPP
-        };
-        if ok { Ok(()) } else { Err(ETIMEDOUT) }
+            fw::SysmembarFlush::GspControl => Err(-95), // -EOPNOTSUPP
+        }
     }
 
     pub fn rd64(&self, fb: u64) -> u64 {
@@ -1050,35 +1053,43 @@ pub(crate) fn bar1_identity(g: &mut Ga10xGpu) -> Result<(), i32> {
             let restored_hw =
                 writes_ok && g.fb_flush().is_ok() && kind.issue(g, root).is_ok();
             if restored_hw {
-                let upper_probe_ok = fw::bar1_static_fallback_probe_va(
+                let upper_probe = fw::bar1_static_fallback_probe_va(
                     g.mem.client_base,
                     g.mem.client_last,
                     static_end,
                     vram,
                 )
-                .is_some_and(|va| {
-                    bar1_roundtrip_probe(g, va, va)
-                        .is_ok_and(|(got, back)| got == 0x6a10_2b1a && back == 0x51de_0ba1)
+                .ok_or(EINVAL)
+                .and_then(|va| {
+                    let (got, back) = bar1_roundtrip_probe(g, va, va)?;
+                    if got == 0x6a10_2b1a && back == 0x51de_0ba1 {
+                        Ok(())
+                    } else {
+                        Err(EIO)
+                    }
                 });
-                if upper_probe_ok {
-                    g.mem.bar1_mapped = vram;
-                    crate::ga10x_gsp::error(
-                        g.mem.regs.0,
-                        b"BAR1 dynamic init failed; restored static 1:1 (err, static_mapped)\0",
-                        e as u64,
-                        g.mem.bar1_mapped,
-                        0,
-                        0,
-                    );
-                } else {
-                    crate::ga10x_gsp::error(
-                        g.mem.regs.0,
-                        b"BAR1 dynamic init failed; static restore check failed, keeping verified prefix (err, static_mapped)\0",
-                        e as u64,
-                        g.mem.bar1_mapped,
-                        0,
-                        0,
-                    );
+                match upper_probe {
+                    Ok(()) => {
+                        g.mem.bar1_mapped = vram;
+                        crate::ga10x_gsp::error(
+                            g.mem.regs.0,
+                            b"BAR1 dynamic init failed; restored static 1:1 (err, static_mapped)\0",
+                            e as u64,
+                            g.mem.bar1_mapped,
+                            0,
+                            0,
+                        );
+                    }
+                    Err(probe_err) => {
+                        crate::ga10x_gsp::error(
+                            g.mem.regs.0,
+                            b"BAR1 dynamic init failed; static restore check failed, keeping verified prefix (err, probe_err, static_mapped)\0",
+                            e as u64,
+                            probe_err as u64,
+                            g.mem.bar1_mapped,
+                            0,
+                        );
+                    }
                 }
             } else {
                 crate::ga10x_gsp::error(
