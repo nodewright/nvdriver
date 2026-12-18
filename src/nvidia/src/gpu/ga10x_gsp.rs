@@ -976,26 +976,41 @@ const FB_FLUSH_FAST_READS: u32 = 1000;
 /// (`kmemsysDoCacheOp_GM107`).
 const FB_FLUSH_TIMEOUT_US: u64 = 100_000;
 
+#[inline]
+const fn is_legacy_flush_pri_error(word: u32) -> bool {
+    (word & 0xfff0_0000) == 0xbad0_0000
+}
+
 /// Waits for an FB flush started by writing 1 to [`UFLUSH_FB_FLUSH`]: [`FB_FLUSH_FAST_READS`] reads without the
 /// clock, then up to [`FB_FLUSH_TIMEOUT_US`] with `pause` between reads. The second loop is the kernel's
-/// `poll_busy`, taken here so host tests can drive the clock. Returns `false` if the flush is still busy.
+/// `poll_busy`, taken here so host tests can drive the clock. Returns `false` if the flush is still busy
+/// or if `NV_UFLUSH_FB_FLUSH` returns a PRI error word (`0xbad0_0000..=0xbadf_ffff`).
 pub fn fb_flush_wait(
     mut read: impl FnMut() -> u32,
     mut now_ns: impl FnMut() -> u64,
     mut pause: impl FnMut(),
 ) -> bool {
     for _ in 0..FB_FLUSH_FAST_READS {
-        if read() & FB_FLUSH_BUSY == 0 {
+        let v = read();
+        if is_legacy_flush_pri_error(v) {
+            return false;
+        }
+        if v & FB_FLUSH_BUSY == 0 {
             return true;
         }
     }
     let end = now_ns() + FB_FLUSH_TIMEOUT_US * 1000;
     loop {
-        if read() & FB_FLUSH_BUSY == 0 {
+        let v = read();
+        if is_legacy_flush_pri_error(v) {
+            return false;
+        }
+        if v & FB_FLUSH_BUSY == 0 {
             return true;
         }
         if now_ns() > end {
-            return read() & FB_FLUSH_BUSY == 0;
+            let v = read();
+            return !is_legacy_flush_pri_error(v) && (v & FB_FLUSH_BUSY) == 0;
         }
         pause();
     }
@@ -1197,14 +1212,6 @@ impl Bar1Invalidate {
             return Err((e, self.update_bar1_root(io, root, old, fb_len)));
         }
         Ok(())
-    }
-
-    /// Reads the Turing / GA10x VF PRI MMU fault status before touching the BAR1 root.
-    pub fn read_pre_fault_status(self, io: &impl Bar1RootIo) -> Option<u32> {
-        match self {
-            Self::Turing | Self::Ampere => Some(io.read_reg(VF_MMU_FAULT_STATUS)),
-            Self::AllPdbs => None,
-        }
     }
 
     /// Captures BAR1 bind registers (`0xb80f40`/`0xb80f50`, `0x1704`/`0x1710`) and
@@ -4320,6 +4327,16 @@ mod tests {
     #[test]
     fn fb_flush_wait_treats_bit1_as_busy() {
         assert_eq!(run_fb_flush_wait(2, 0b10), (true, 3, 0));
+    }
+
+    #[test]
+    fn fb_flush_wait_rejects_pri_error_words_and_keeps_all_ones_busy() {
+        assert_eq!(run_fb_flush_wait(u64::MAX, 0xbadf_5040), (false, 1, 0));
+        assert_eq!(run_fb_flush_wait(u64::MAX, 0xbadf_0000), (false, 1, 0));
+        assert_eq!(run_fb_flush_wait(2, u32::MAX), (true, 3, 0));
+        let (done, _, elapsed) = run_fb_flush_wait(u64::MAX, u32::MAX);
+        assert!(!done);
+        assert!(elapsed > FB_FLUSH_TIMEOUT_US * 1000);
     }
 
     #[test]

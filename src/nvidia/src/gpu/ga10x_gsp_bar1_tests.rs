@@ -581,7 +581,6 @@ fn ga102_bar1_root_rejects_all_ones_in_either_word() {
 fn bar1_failure_diag_reads_bind_and_vf_fault_regs_on_turing_and_ampere() {
     for kind in [turing(), ga102()] {
         let io = Mock::new(&[0x3]);
-        assert_eq!(kind.read_pre_fault_status(&io), Some(0x8000_0001));
         assert_eq!(
             kind.read_failure_diag(&io),
             Some(Bar1FailureDiag {
@@ -598,7 +597,6 @@ fn bar1_failure_diag_reads_bind_and_vf_fault_regs_on_turing_and_ampere() {
         assert_eq!(
             *io.trace.borrow(),
             [
-                Read(FAULT_STATUS, 0x8000_0001),
                 Read(BLOCK, BIND),
                 Read(STATUS, 0x3),
                 Read(PBUS_BAR1_BLOCK, 0x802b_73c0),
@@ -617,7 +615,6 @@ fn bar1_failure_diag_reads_bind_and_vf_fault_regs_on_turing_and_ampere() {
 #[test]
 fn bar1_failure_diag_skips_all_pdbs_with_zero_reads() {
     let io = Mock::new(&[]);
-    assert_eq!(Bar1Invalidate::AllPdbs.read_pre_fault_status(&io), None);
     assert_eq!(Bar1Invalidate::AllPdbs.read_failure_diag(&io), None);
     assert!(io.trace.borrow().is_empty());
 }
@@ -672,4 +669,9 @@ fn turing_bar1_root_success_skips_on_failure() {
         Ok(())
     );
     assert_eq!(io.root.get(), NEW);
+    assert!(!io
+        .trace
+        .borrow()
+        .iter()
+        .any(|op| matches!(op, Read(FAULT_STATUS, _))));
 }
