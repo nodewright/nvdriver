@@ -4835,7 +4835,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 
 	if (crtc_state && crtc_state->event) {
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
-		if (crtc_state->async_flip && commit_rc == 0)
+		if (commit_rc != 0 || crtc_state->async_flip)
 			drm_crtc_send_vblank_event(crtc, crtc_state->event);
 		else if (drm_crtc_vblank_get(crtc) == 0)
 			drm_crtc_arm_vblank_event(crtc, crtc_state->event);
