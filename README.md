@@ -27,18 +27,20 @@
 - [ ] [`#1421`](https://github.com/nvdriver/nvdriver/pull/1421) merged upstream, then rebase `fix/tu102-display-2048` onto `master` and open clean PR closing [`#2048`](https://github.com/nvdriver/nvdriver/issues/2048)
 
 ### Phase 1 — Simultaneous Dual-Head KDE Wayland & `fbdev=1`
-- [ ] Drive both `3440×1440@75Hz` and `2560×1440@75Hz` simultaneously (`Head 0` + `Head 1`) with hardware cursors on both screens
-- [ ] Verify `fbdev=1` boot console handoff (Plymouth, TTY switching, SDDM login)
-- [ ] Boot Weston DRM Wayland first, then full KDE Plasma KWin Wayland session (explicit sync, XWayland, browser GPU compositing, DP audio)
-- [ ] Stress-test Vulkan, DXVK, and VKD3D-Proton workloads under the 256 MiB non-ReBAR BAR1 aperture and fix any dual-head SOR, cursor, page-flip, or dynamic-BAR1 churn issues
+> **Status:** Offline engineering, verification, and staging complete (`feat/tu102-phase1-wayland`), awaiting bare-metal run.
+- [ ] Drive both `3440×1440@75Hz` and `2560×1440@75Hz` simultaneously (`Head 0` + `Head 1`) with hardware cursors on both screens _(offline-engineered, verified, and staged; awaiting bare-metal run)_
+- [ ] Verify `fbdev=1` boot console handoff (Plymouth, TTY switching, SDDM login) _(offline-engineered, verified, and staged; awaiting bare-metal run)_
+- [ ] Boot Weston DRM Wayland first, then full KDE Plasma KWin Wayland session (explicit sync, XWayland, browser GPU compositing, DP audio) _(offline-engineered, verified, and staged; awaiting bare-metal run)_
+- [ ] Stress-test Vulkan, DXVK, and VKD3D-Proton workloads under the 256 MiB non-ReBAR BAR1 aperture and fix any dual-head SOR, cursor, page-flip, or dynamic-BAR1 churn issues _(offline-engineered, verified, and staged; awaiting bare-metal run)_
 
 ### Phase 2 — Native `620.85.02` Userspace & GSP-RM on Turing (`gsp_tu10x.bin`)
-- [ ] Test unmodified host `620.85.02` Wayland/Vulkan/OpenGL/CUDA stack over the current 580-mode R620 compat layer and catalog any gaps
-- [ ] Bring up native `ga10x_gsp_rm=620.85.02` (GMCAPI) on TU10x using `gsp_tu10x.bin` and `ucodes_tu10x.bin` (lifting the current AD10x-only profile gate; also helps [`#1849`](https://github.com/nvdriver/nvdriver/issues/1849))
-- [ ] Verify full `620.85.02` userspace parity without needing an isolated `580.196.07` userspace
+> **Status:** In progress / staged offline — offline gates and module build/IBT checks complete on local `feat/tu102-phase2-gsp620` (`ga10x_gsp_rm=620.85.02`, `gsp_tu10x.bin` / `ucodes_tu10x.bin`), awaiting bare-metal field run against host `620.85.02` userspace.
+- [ ] Test unmodified host `620.85.02` Wayland/Vulkan/OpenGL/CUDA stack over the current 580-mode R620 compat layer and catalog any gaps _(awaiting bare-metal run)_
+- [ ] Bring up native `ga10x_gsp_rm=620.85.02` (GMCAPI) on TU10x using `gsp_tu10x.bin` and `ucodes_tu10x.bin` (lifting the current AD10x-only profile gate; also helps [`#1849`](https://github.com/nvdriver/nvdriver/issues/1849)) _(offline-engineered, verified, and staged on `feat/tu102-phase2-gsp620`; awaiting bare-metal field run)_
+- [ ] Verify full `620.85.02` userspace parity without needing an isolated `580.196.07` userspace _(awaiting bare-metal field run)_
 
 ### Phase 3 — Daily-Driver Reliability
-- [ ] DisplayPort hotplug & monitor power-cycle detection via GSP-RM hotplug event subscription ([`#2088`](https://github.com/nvdriver/nvdriver/issues/2088))
+- [ ] DisplayPort hotplug & monitor power-cycle detection via GSP-RM hotplug event subscription ([`#2088`](https://github.com/nvdriver/nvdriver/issues/2088); active PRs [`#2097`](https://github.com/nvdriver/nvdriver/pull/2097), [`#2090`](https://github.com/nvdriver/nvdriver/pull/2090))
 - [ ] Bare-metal S3 suspend/resume with GSP-RM, active dual-DP Wayland, and full VRAM/display restoration
 - [ ] UVM `SIGKILL` / crashed-process isolation ([`#2089`](https://github.com/nvdriver/nvdriver/issues/2089)) and RC recovery so one bad client never takes down KWin
 - [ ] Multi-day mixed desktop + gaming + CUDA soak with zero Xids, RPC timeouts, or memory leaks
@@ -76,11 +78,13 @@
 | Item | Current State | Role on Roadmap |
 |---|---|---|
 | [`#1811`](https://github.com/nvdriver/nvdriver/pull/1811) | `OPEN`, `MERGEABLE`, CodeRabbit `APPROVED` | Phase 0 — Turing BAR1 flush & rebind |
-| [`#1421`](https://github.com/nvdriver/nvdriver/pull/1421) | `OPEN`, `MERGEABLE` (`5071cc03`) | Phase 0 — Upstream base for `#2048` (`C57D` usage bounds, `BlankHeadEvo`, DSC) |
+| [`#1421`](https://github.com/nvdriver/nvdriver/pull/1421) | `OPEN`, `MERGEABLE` (merged recent `master`: `51bd3d7e` -> `33428215`) | Phase 0 — Upstream base for `#2048` (`C57D` usage bounds, `BlankHeadEvo`, DSC) |
 | [`#2048`](https://github.com/nvdriver/nvdriver/issues/2048) | `OPEN` (local fix [`2aed5719`](https://github.com/nodewright/nvdriver/commit/2aed5719b3656604b5f9a3eb000534fa7268f002)) | Phase 0 — TU102 dual-DP bringup, DPMS & clean teardown |
 | [`#771`](https://github.com/nvdriver/nvdriver/issues/771) | `OPEN` | Phase 0 — Original TU102 `0xbad0accf` BAR1 issue |
 | [`#1616`](https://github.com/nvdriver/nvdriver/issues/1616) | `OPEN` | Phase 0 — Community validation matrix (TU102 row updated) |
-| [`#2088`](https://github.com/nvdriver/nvdriver/issues/2088) | `OPEN` | Phase 3 — GSP-RM DisplayPort hotplug events |
+| [`#2088`](https://github.com/nvdriver/nvdriver/issues/2088) | `OPEN` (active PRs [`#2097`](https://github.com/nvdriver/nvdriver/pull/2097), [`#2090`](https://github.com/nvdriver/nvdriver/pull/2090) by `@nishchaysinha`) | Phase 3 — GSP-RM DisplayPort hotplug events |
+| [`#2097`](https://github.com/nvdriver/nvdriver/pull/2097) | `OPEN` (`@nishchaysinha`, refs `#2088`) | Phase 3 — `modeset: ask GSP-RM for display hotplug events` |
+| [`#2090`](https://github.com/nvdriver/nvdriver/pull/2090) | `OPEN` (`@nishchaysinha`, refs `#2088`) | Phase 3 — `ga10x/events: retrigger a GSP interrupt that was pending before the arm` |
 | [`#2089`](https://github.com/nvdriver/nvdriver/issues/2089) | `OPEN` | Phase 3 — UVM process-kill channel-stop ordering |
 | [`#1849`](https://github.com/nvdriver/nvdriver/issues/1849) | `OPEN` | Phase 2 — GSP-RM boot when only `620.85.02` firmware is installed |
 
