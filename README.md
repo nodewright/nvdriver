@@ -27,17 +27,17 @@
 - [ ] [`#1421`](https://github.com/nvdriver/nvdriver/pull/1421) merged upstream, then rebase `fix/tu102-display-2048` onto `master` and open clean PR closing [`#2048`](https://github.com/nvdriver/nvdriver/issues/2048)
 
 ### Phase 1 — Simultaneous Dual-Head KDE Wayland & `fbdev=1`
-> **Status:** Offline engineering, verification, and staging complete (`feat/tu102-phase1-wayland`), awaiting bare-metal run.
-- [ ] Drive both `3440×1440@75Hz` and `2560×1440@75Hz` simultaneously (`Head 0` + `Head 1`) with hardware cursors on both screens _(offline-engineered, verified, and staged; awaiting bare-metal run)_
-- [ ] Verify `fbdev=1` boot console handoff (Plymouth, TTY switching, SDDM login) _(offline-engineered, verified, and staged; awaiting bare-metal run)_
-- [ ] Boot Weston DRM Wayland first, then full KDE Plasma KWin Wayland session (explicit sync, XWayland, browser GPU compositing, DP audio) _(offline-engineered, verified, and staged; awaiting bare-metal run)_
-- [ ] Stress-test Vulkan, DXVK, and VKD3D-Proton workloads under the 256 MiB non-ReBAR BAR1 aperture and fix any dual-head SOR, cursor, page-flip, or dynamic-BAR1 churn issues _(offline-engineered, verified, and staged; awaiting bare-metal run)_
+> **Status:** Bare-metal probe/DRM/Vulkan/GLES/BAR1 suite PASS (`feat/tu102-phase1-wayland`, 0 Xids, clean teardown); Weston and KDE Plasma KWin sessions remain to be tested.
+- [x] Drive both `3440×1440@75Hz` and `2560×1440@75Hz` simultaneously (`Head 0` + `Head 1`) with hardware cursors on both screens (`16.675 ms`, 0 Xids, bare-metal verified)
+- [x] Verify `fbdev=1` handoff (`nvidia-drmdrmfb`, `3440×1440`), `audio_elds=2`, `desktop-drm-smoke` (`19/19` bare, `17/17` named, `crtc_crc32=true`), Vulkan + GLES (`4096/4096` pixels), 320 MiB BAR1 churn, and clean teardown _(bare-metal verified; Plymouth/TTY/SDDM login check remains under compositor milestone)_
+- [ ] Boot Weston DRM Wayland first, then full KDE Plasma KWin Wayland session (explicit sync, XWayland, browser GPU compositing, DP audio, Plymouth/TTY/SDDM)
+- [ ] Stress-test Vulkan, DXVK, and VKD3D-Proton workloads under the 256 MiB non-ReBAR BAR1 aperture and fix any dual-head SOR, cursor, page-flip, or dynamic-BAR1 churn issues _(320 MiB `phase1-vk-bar1-churn` PASS; gaming/DXVK/VKD3D soak remains)_
 
 ### Phase 2 — Native `620.85.02` Userspace & GSP-RM on Turing (`gsp_tu10x.bin`)
-> **Status:** In progress / staged offline — offline gates and module build/IBT checks complete on local `feat/tu102-phase2-gsp620` (`ga10x_gsp_rm=620.85.02`, `gsp_tu10x.bin` / `ucodes_tu10x.bin`), awaiting bare-metal field run against host `620.85.02` userspace.
-- [ ] Test unmodified host `620.85.02` Wayland/Vulkan/OpenGL/CUDA stack over the current 580-mode R620 compat layer and catalog any gaps _(awaiting bare-metal run)_
-- [ ] Bring up native `ga10x_gsp_rm=620.85.02` (GMCAPI) on TU10x using `gsp_tu10x.bin` and `ucodes_tu10x.bin` (lifting the current AD10x-only profile gate; also helps [`#1849`](https://github.com/nvdriver/nvdriver/issues/1849)) _(offline-engineered, verified, and staged on `feat/tu102-phase2-gsp620`; awaiting bare-metal field run)_
-- [ ] Verify full `620.85.02` userspace parity without needing an isolated `580.196.07` userspace _(awaiting bare-metal field run)_
+> **Status:** Native `ga10x_gsp_rm=620.85.02` booted first try on TU102 (`feat/tu102-phase2-gsp620`, 0 Xids, clean teardown) with `nvidia-smi` (CUDA 13.5), dual-head Wayland/DRM/CRC32/audio, Vulkan `1.4.357`, and 320 MiB BAR1 churn PASS; R620 NVKMS ABI, DRM `0x1d`/`0x1e`, 1D linear GL surface, `VblankSemControl`, and `#2164`/`#1352` fixes staged to resolve `desktop-gl-vk-probe` (`4088/4096`, `egl_native_fence_fd=-1`).
+- [ ] Test unmodified host `620.85.02` Wayland/Vulkan/OpenGL/CUDA stack over the current 580-mode R620 compat layer and catalog any gaps _(`nvidia-smi`, Vulkan `1.4.357`, dual-head Wayland/DRM/CRC32/audio PASS; GLES retest staged with R620 NVKMS/DRM fixes; opt-in CUDA suite wired)_
+- [x] Bring up native `ga10x_gsp_rm=620.85.02` (GMCAPI) on TU10x using `gsp_tu10x.bin` and `ucodes_tu10x.bin` (lifting the current AD10x-only profile gate; also helps [`#1849`](https://github.com/nvdriver/nvdriver/issues/1849)) _(bare-metal boot verified first try: `fwsec-frts`, `booter-load`, `GSP_INIT`, `identity LUT ready`, 0 Xids, clean teardown)_
+- [ ] Verify full `620.85.02` userspace parity without needing an isolated `580.196.07` userspace _(re-verifying GLES + explicit sync `0x1d`/`0x1e` + optional CUDA parity next)_
 
 ### Phase 3 — Daily-Driver Reliability
 - [ ] DisplayPort hotplug & monitor power-cycle detection via GSP-RM hotplug event subscription ([`#2088`](https://github.com/nvdriver/nvdriver/issues/2088); active PRs [`#2097`](https://github.com/nvdriver/nvdriver/pull/2097), [`#2090`](https://github.com/nvdriver/nvdriver/pull/2090))
@@ -77,8 +77,8 @@
 
 | Item | Current State | Role on Roadmap |
 |---|---|---|
-| [`#1811`](https://github.com/nvdriver/nvdriver/pull/1811) | `OPEN`, `MERGEABLE`, CodeRabbit `APPROVED` | Phase 0 — Turing BAR1 flush & rebind |
-| [`#1421`](https://github.com/nvdriver/nvdriver/pull/1421) | `OPEN`, `MERGEABLE` (merged recent `master`: `51bd3d7e` -> `33428215`) | Phase 0 — Upstream base for `#2048` (`C57D` usage bounds, `BlankHeadEvo`, DSC) |
+| [`#1811`](https://github.com/nvdriver/nvdriver/pull/1811) | `OPEN`, `MERGEABLE`, CodeRabbit `APPROVED` on `5cf32287` (awaiting CI approval) | Phase 0 — Turing BAR1 flush & rebind |
+| [`#1421`](https://github.com/nvdriver/nvdriver/pull/1421) | `OPEN`, `MERGEABLE` (`20e71df0`) | Phase 0 — Upstream base for `#2048` (`C57D` usage bounds, `BlankHeadEvo`, DSC) |
 | [`#2048`](https://github.com/nvdriver/nvdriver/issues/2048) | `OPEN` (local fix [`2aed5719`](https://github.com/nodewright/nvdriver/commit/2aed5719b3656604b5f9a3eb000534fa7268f002)) | Phase 0 — TU102 dual-DP bringup, DPMS & clean teardown |
 | [`#771`](https://github.com/nvdriver/nvdriver/issues/771) | `OPEN` | Phase 0 — Original TU102 `0xbad0accf` BAR1 issue |
 | [`#1616`](https://github.com/nvdriver/nvdriver/issues/1616) | `OPEN` | Phase 0 — Community validation matrix (TU102 row updated) |
