@@ -2345,7 +2345,7 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		if (nvkms_call(ms_fd, 34, cue, sizeof(cue)) != 0)
 			MS_FAIL(86);
 
-		/* FlipLock is not implemented -> EINVAL. */
+		/* This checks rejection only: FlipLock returns EINVAL for every size (SD-15). */
 		memset(flg, 0, sizeof(flg));
 		memcpy(flg + 0, &dev_h, 4);
 		memcpy(flg + 4, &disp_h, 4);
