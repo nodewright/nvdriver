@@ -282,7 +282,11 @@ static u32 mock_rm_free_ctx_rc = 0U;
 
 static void kms_zap_mem_bar1_revokers(struct nv_rs_kms_memory *m) { m->bar1_revoked = true; }
 static void kms_release_sysmem_dma(struct nv_rs_kms_mem_entry *e) { (void)e; }
-static void kms_release_sysmem_pages(struct nv_rs_kms_mem_entry *e) { (void)e; }
+static void kms_release_sysmem_pages(struct nv_rs_kms_mem_entry *e) {
+    /* Each entry owns the array; the pages themselves are static. */
+    kvfree(e->mem.pages);
+    e->mem.pages = NULL;
+}
 static void iounmap(void __iomem *p) { (void)p; }
 static void vunmap(void *p) { (void)p; }
 static int kms_attach_sysmem_rm_handle(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {
