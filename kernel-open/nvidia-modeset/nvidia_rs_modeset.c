@@ -898,6 +898,10 @@ struct nv_rs_vblank_waiter {
 #define NV_KMS_AUDIO_CLEANUP_MUTE       (1U << 1)
 #define NV_KMS_AUDIO_CLEANUP_DP_DISABLE (1U << 2)
 
+struct ca_boot_state {
+	u32 sor, window, display, cursor;
+};
+
 struct nv_rs_kms_head_state {
 	struct nv_rs_kms_device *dev;
 	u32 head;
@@ -943,6 +947,8 @@ struct nv_rs_kms_head_state {
 	struct nv_rs_kms_mode_timings hw_mode;
 	/* Per-head DP 1.4a DSC state (stored in head_state to keep kernel stack tiny). */
 	bool hw_detach_pending;          /* Core disable timed out; force quiesce + full modeset */
+	bool hw_boot_saved;
+	struct ca_boot_state hw_boot_state;
 	bool hw_disable_cleanup_pending; /* Core detach confirmed; retry DSC teardown + DPMS off only */
 	u32  hw_pending_cleanup_dpy_mask;/* Attempted displays needing DSC teardown retry */
 	bool hw_dsc_enabled;
@@ -5417,32 +5423,110 @@ static u32 kms_sor_protocol_for_conn(u32 conn_type)
 }
 
 /* Issues NV0073_CTRL_CMD_DFP_ASSIGN_SOR (0x00731152, 80 bytes, REA nvAssignSOREvo &
- * RefreshSORAssignments) so GSP-RM assigns the SOR crossbar for `dpy_id`, and returns
- * the assigned primary SOR index from `sorAssignList[4]` at +0x28 (stride 8:
- * `{ u32 displayMask, u32 sorType }`, sorType 1=primary / 2=secondary), or `fallback`. */
-static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 fallback)
+ * RefreshSORAssignments) so GSP-RM assigns the SOR crossbar for `dpy_id` while
+ * excluding any SORs in `sor_exclude_mask`, and returns the assigned SOR index
+ * from `sorAssignList[4]` at +0x28 (stride 8: `{ u32 displayMask, u32 sorType }`,
+ * sorType 1=primary / 2=secondary).
+ * stock divergence SD-282: if RM succeeds (`st == 0`) and matches `dpy_id` only
+ * on excluded SOR(s), return `NVDISP_SOR_NONE` rather than stealing a peer head's
+ * active/hw_detach_pending SOR or falling back to an unconfirmed hint. When RM
+ * fails, returns no matching entry, or has no RM client, retain `fallback` only
+ * if it is within `max_sors` and not excluded, and return `NVDISP_SOR_NONE`
+ * otherwise. */
+static u32 kms_assign_sor_gsp_excl(struct nv_rs_kms_device *dev, u32 dpy_id,
+				   u32 fallback, u32 sor_exclude_mask)
 {
 	u8 params[80];
 	u32 st, sor;
+	u32 max_sors = (dev && dev->caps.max_sors) ? dev->caps.max_sors : 4U;
+	u32 scan_sors = min_t(u32, max_sors, 4U);
+	bool fallback_excluded = fallback < 32U && (sor_exclude_mask & (1U << fallback)) != 0U;
+	u32 safe_fallback = (fallback < max_sors && !fallback_excluded) ? fallback : NVDISP_SOR_NONE;
+	bool saw_excluded = false;
 
 	if (!dev || !dev->h_client || dpy_id == 0)
-		return fallback;
+		return safe_fallback;
 	memset(params, 0, sizeof(params));
-	/* +0x00 subDeviceInstance = 0, +0x04 displayId = dpy_id, +0x08 sorExcludeMask = 0 */
+	/* +0x00 subDeviceInstance = 0, +0x04 displayId = dpy_id, +0x08 sorExcludeMask */
 	memcpy(params + 4, &dpy_id, sizeof(dpy_id));
+	memcpy(params + 8, &sor_exclude_mask, sizeof(sor_exclude_mask));
 	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
 			    NV0073_CMD_DFP_ASSIGN_SOR, params, sizeof(params));
 	if (st != 0)
-		return fallback;
-	for (sor = 0; sor < 4U; sor++) {
+		return safe_fallback;
+	for (sor = 0; sor < scan_sors; sor++) {
 		u32 dpy_mask = 0, sor_type = 0;
 
 		memcpy(&dpy_mask, params + 0x28 + sor * 8U, sizeof(dpy_mask));
 		memcpy(&sor_type, params + 0x2c + sor * 8U, sizeof(sor_type));
-		if ((dpy_mask & dpy_id) == dpy_id && (sor_type == 1U || sor_type == 2U))
+		if ((dpy_mask & dpy_id) == dpy_id && (sor_type == 1U || sor_type == 2U)) {
+			if (sor < 32U && (sor_exclude_mask & (1U << sor))) {
+				saw_excluded = true;
+				continue;
+			}
 			return sor;
+		}
 	}
-	return fallback;
+	if (saw_excluded)
+		return NVDISP_SOR_NONE;
+	return safe_fallback;
+}
+
+static u32 kms_build_sor_exclude_mask(const struct nv_rs_kms_device *dev,
+				      u32 head, u32 dpy_id)
+{
+	u32 sor_exclude_mask = 0U;
+	u32 max_sors, num_heads, h;
+
+	if (!dev)
+		return 0U;
+	max_sors = dev->caps.max_sors ? dev->caps.max_sors : 4U;
+	num_heads = min_t(u32, dev->num_heads, NV_RS_KMS_MAX_HEADS);
+	for (h = 0; h < num_heads; h++) {
+		const struct nv_rs_kms_head_state *oh = &dev->heads[h];
+		bool active = READ_ONCE(oh->hw_active);
+		bool detach_pending = READ_ONCE(oh->hw_detach_pending);
+		u32 oh_dpy = READ_ONCE(oh->hw_dpy_id);
+		u32 oh_sor = READ_ONCE(oh->hw_sor);
+
+		if (h == head)
+			continue;
+		if ((active || (detach_pending && oh_dpy != 0U)) &&
+		    oh_dpy != dpy_id &&
+		    oh_sor != NVDISP_SOR_NONE &&
+		    oh_sor < max_sors && oh_sor < 32U)
+			sor_exclude_mask |= (1U << oh_sor);
+	}
+	return sor_exclude_mask;
+}
+
+/* stock divergence SD-282: zero-mutation SOR availability precheck evaluated
+ * before ca_firmware_head() adoption, kms_hw_quiesce_heads_for_enable(), or
+ * kms_audio_disable_head() so exhausted SORs fail early without mutating state. */
+static bool kms_sor_precheck_available(const struct nv_rs_kms_device *dev,
+				       u32 head, u32 dpy_id, u32 fallback)
+{
+	u32 max_sors, scan_mask, sor_exclude_mask;
+	bool fallback_excluded;
+
+	if (!dev)
+		return false;
+	max_sors = dev->caps.max_sors ? dev->caps.max_sors : 4U;
+	sor_exclude_mask = kms_build_sor_exclude_mask(dev, head, dpy_id);
+	fallback_excluded = fallback < 32U &&
+			    (sor_exclude_mask & (1U << fallback)) != 0U;
+	if (!dev->h_client || dpy_id == 0U)
+		return fallback < max_sors && !fallback_excluded;
+	scan_mask = (1U << min_t(u32, max_sors, 4U)) - 1U;
+	return (fallback < max_sors && !fallback_excluded) ||
+	       (sor_exclude_mask & scan_mask) != scan_mask;
+}
+
+static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *dev, u32 head, u32 dpy_id, u32 fallback)
+{
+	u32 sor_exclude_mask = kms_build_sor_exclude_mask(dev, head, dpy_id);
+
+	return kms_assign_sor_gsp_excl(dev, dpy_id, fallback, sor_exclude_mask);
 }
 
 /* Issues NV0073_CTRL_CMD_SPECIFIC_SET_HDMI_ENABLE (0x00730273, 12 bytes, REA
@@ -7699,10 +7783,6 @@ void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
 }
 EXPORT_SYMBOL(nv_rs_kms_boot_route);
 
-struct ca_boot_state {
-	u32 sor, window, display, cursor;
-};
-
 /* Best effort only. Restoring the old Core bindings cannot undo a lost
  * physical link. Keep the binding pending for detach on the next attempt.
  */
@@ -8221,6 +8301,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				kms_dp_mark_dsc_cleanup(dev, prev_dpy, prev_dpy, prev_dpy);
 			if (!kms_dp_teardown_dsc_gsp(dev, prev_dpy)) {
 				kms_dp_update_head_cleanup(hs, prev_dpy, 0U);
+				hs->hw_boot_saved = false;
 				hs->hw_dsc_enabled = false;
 				memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
 				return -EBUSY;
@@ -8231,6 +8312,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_detach_pending = false;
 		hs->hw_disable_cleanup_pending = false;
 		hs->hw_dpy_id = 0;
+		hs->hw_boot_saved = false;
 		hs->hw_dsc_enabled = false;
 		memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
 		hs->hw_cursor_handle_id = 0;
@@ -8275,6 +8357,18 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	if (have_surface && dev->caps.window_channel_class >= 0xc97eU &&
 	    kms_scanout_vram_unresolved(commit->primary_mem)) {
 		pr_warn_ratelimited("nvidia_rs_modeset: head %u flip not programmed: no video memory address\n",
+				    head);
+		return -EIO;
+	}
+
+	/* Never emit a Blackwell C9/CA VALID=1 surface descriptor pointing at DMA 0x0,
+	 * nor allow primary_dma_addr + fb_offset to wrap modulo 2^64.
+	 * Video memory offset 0 is a valid address. */
+	if (have_surface && dev->caps.window_channel_class >= 0xc97eU &&
+	    !(commit->primary_mem && commit->primary_mem->is_vidmem) &&
+	    (commit->primary_dma_addr == 0ULL ||
+	     commit->primary_dma_addr > U64_MAX - (u64)commit->fb_offset)) {
+		pr_warn_ratelimited("nvidia_rs_modeset: head %u flip not programmed: zero sysmem address\n",
 				    head);
 		return -EIO;
 	}
@@ -8324,6 +8418,12 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		u32 sor;
 		u32 sor_proto;
 		bool link_ok = true;
+		bool prev_audio_active = false;
+		u32 prev_audio_dpy_id = 0U;
+		u32 prev_audio_conn_type = NV_RS_KMS_CONN_UNKNOWN;
+		u8 prev_audio_eld_len = 0U;
+		u8 prev_audio_max_freq = 0U;
+		u8 prev_audio_eld[NV_RS_KMS_ELD_MAX_BYTES];
 		/* NVC57D/NVC67D/NVC77D/NVC97D/NVCA7D_HEAD_SET_CONTROL_OUTPUT_RESOURCE:
 		 * bits [1:0]=COMPLETE_RASTER (1), bit 2=NHSYNC, bit 3=NVSYNC,
 		 * bits [7:4]=PIXEL_DEPTH (4=BPP_24_444 8bpc, 5=BPP_30_444 10bpc),
@@ -8351,27 +8451,43 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			  ((dev->caps.core_channel_class >= 0xc57dU) ? (0x3fU << 26) : 0U);
 		if (ca_check_route(dev, commit->dpy_id, head))
 			return -EINVAL;
+		/* stock divergence SD-282: fail before ca_firmware_head() adoption,
+		 * head quiesce, or audio mute when no unexcluded SOR can serve this head. */
+		if (!kms_sor_precheck_available(dev, head, commit->dpy_id, fallback_sor))
+			return -EBUSY;
 		if (ca_firmware_head(dev, head) && commit->connector_type == NV_RS_KMS_CONN_DP &&
-		    commit->dpy_id == dev->ca_boot_dpy && !hs->hw_dpy_id &&
-		    !hs->hw_detach_pending && dev->ca_boot_sor < max_sors) {
-			u32 boot_id = readl(core_ctrl + hbase + NVDISP_HEAD_SET_DISPLAY_ID0);
-			u32 ctrl = readl(core_ctrl + NVDISP_CORE_SOR_SET_CTRL_BASE +
-					 dev->ca_boot_sor * 0x20U);
-			u32 owner = readl(core_ctrl + NVDISP_CORE_WIN_SET_CTRL_BASE + win * 0x80U);
+		    commit->dpy_id == dev->ca_boot_dpy && dev->ca_boot_sor < max_sors) {
+			if (!hs->hw_dpy_id && !hs->hw_detach_pending) {
+				u32 boot_id = readl(core_ctrl + hbase + NVDISP_HEAD_SET_DISPLAY_ID0);
+				u32 ctrl = readl(core_ctrl + NVDISP_CORE_SOR_SET_CTRL_BASE +
+						 dev->ca_boot_sor * 0x20U);
+				u32 owner = readl(core_ctrl + NVDISP_CORE_WIN_SET_CTRL_BASE + win * 0x80U);
 
-			/* Recheck ownership immediately before the first detach. */
-			if ((!boot_id || boot_id == commit->dpy_id) &&
-			    ca_dp_route_matches(ctrl, head) && (owner & 0xfU) == head) {
-				/* Reserve detach plus the largest follow-up before blanking. */
+				/* Recheck ownership immediately before the first detach. */
+				if ((!boot_id || boot_id == commit->dpy_id) &&
+				    ca_dp_route_matches(ctrl, head) && (owner & 0xfU) == head) {
+					/* Reserve detach plus the largest follow-up before blanking. */
+					if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 800U))
+						return -EBUSY;
+					boot.sor = ctrl;
+					boot.window = owner;
+					boot.display = boot_id;
+					boot.cursor = readl(core_ctrl + hbase + NVDISP_HEAD_SET_CTRL_CURSOR);
+					hs->hw_boot_state = boot;
+					hs->hw_boot_saved = true;
+					hs->hw_sor = dev->ca_boot_sor;
+					hs->hw_dpy_id = commit->dpy_id;
+					hs->hw_detach_pending = true;
+					adopted = true;
+				}
+			} else if (hs->hw_boot_saved && hs->hw_detach_pending &&
+				   hs->hw_dpy_id == commit->dpy_id &&
+				   hs->hw_sor == dev->ca_boot_sor) {
+				/* Re-adopt across atomic_commit_tail retries so repeated SOR
+				 * refusals restore the firmware boot bindings every time. */
 				if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 800U))
 					return -EBUSY;
-				boot.sor = ctrl;
-				boot.window = owner;
-				boot.display = boot_id;
-				boot.cursor = readl(core_ctrl + hbase + NVDISP_HEAD_SET_CTRL_CURSOR);
-				hs->hw_sor = dev->ca_boot_sor;
-				hs->hw_dpy_id = commit->dpy_id;
-				hs->hw_detach_pending = true;
+				boot = hs->hw_boot_state;
 				adopted = true;
 			}
 		}
@@ -8389,6 +8505,18 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		win_off = win_off && !hs->hw_win_off;
 		if (!adopted && !nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 352U))
 			return -EBUSY;
+		/* Snapshot active audio after quiesce (so any detached head is already
+		 * inactive) and before pre-assignment mute clears hw_audio_active. */
+		if (hs->hw_audio_active && hs->hw_audio_dpy_id != 0U) {
+			prev_audio_active = true;
+			prev_audio_dpy_id = hs->hw_audio_dpy_id;
+			prev_audio_conn_type = hs->hw_audio_conn_type;
+			prev_audio_eld_len = min_t(u8, hs->hw_audio_eld_len,
+						   (u8)NV_RS_KMS_ELD_MAX_BYTES);
+			prev_audio_max_freq = hs->hw_audio_max_freq;
+			if (prev_audio_eld_len > 0U)
+				memcpy(prev_audio_eld, hs->hw_audio_eld, prev_audio_eld_len);
+		}
 		/* Tear down prior audio only after mode validation, Core quiesce, and
 		 * Core ring space checks succeed so a rejected/busy modeset never mutes
 		 * currently running audio. */
@@ -8402,9 +8530,6 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 					      commit->connector_type == NV_RS_KMS_CONN_DP);
 			kms_audio_disable_head(dev, hs, will_reenable);
 		}
-		/* Reusing commit->dpy_id invalidates any prior disconnect observation. */
-		if (commit->dpy_id != 0U)
-			kms_dp_clear_disconnected(dev, commit->dpy_id);
 		memset(&hs->pending_dsc_plan, 0, sizeof(hs->pending_dsc_plan));
 		if (!hs->hw_active && hs->hw_dpy_id != 0 && hs->hw_dpy_id != commit->dpy_id) {
 			u32 old_dpy = hs->hw_dpy_id;
@@ -8416,14 +8541,39 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				kms_dp_update_head_cleanup(hs, 0U, old_dpy);
 			}
 			hs->hw_dpy_id = 0;
-			hs->hw_disable_cleanup_pending = false;
-		} else if (hs->hw_dpy_id == commit->dpy_id) {
+			hs->hw_boot_saved = false;
 			hs->hw_disable_cleanup_pending = false;
 		}
 		(void)kms_dp_drain_head_pending_mask(dev, hs, commit->dpy_id);
-		sor = kms_assign_sor_gsp(dev, commit->dpy_id, fallback_sor);
-		if (sor >= max_sors)
-			sor = fallback_sor;
+		sor = kms_assign_sor_gsp(dev, head, commit->dpy_id, fallback_sor);
+		if (sor == NVDISP_SOR_NONE || sor >= max_sors) {
+			pr_warn("nvidia_rs_modeset: head %u SOR assignment exhausted/failed dpy=0x%x\n",
+				head, commit->dpy_id);
+			if (adopted) {
+				ca_restore_boot(dev, head, &boot);
+			} else if (prev_audio_active && prev_audio_dpy_id != 0U &&
+				   hs->hw_active && hs->hw_dpy_id == prev_audio_dpy_id &&
+				   hs->hw_sor != NVDISP_SOR_NONE) {
+				struct nv_rs_kms_head_commit restore_commit;
+
+				memset(&restore_commit, 0, sizeof(restore_commit));
+				restore_commit.head = head;
+				restore_commit.dpy_id = prev_audio_dpy_id;
+				restore_commit.connector_type = prev_audio_conn_type;
+				restore_commit.audio_eld_len = prev_audio_eld_len;
+				restore_commit.audio_max_freq = prev_audio_max_freq;
+				if (prev_audio_eld_len > 0U)
+					memcpy(restore_commit.audio_eld, prev_audio_eld,
+					       prev_audio_eld_len);
+				kms_audio_enable_head(dev, head, hs, &restore_commit);
+			}
+			return -EBUSY;
+		}
+		/* Reusing commit->dpy_id invalidates any prior disconnect observation. */
+		if (commit->dpy_id != 0U)
+			kms_dp_clear_disconnected(dev, commit->dpy_id);
+		if (hs->hw_dpy_id == commit->dpy_id)
+			hs->hw_disable_cleanup_pending = false;
 		sor_proto = kms_query_or_protocol_gsp(dev, commit->dpy_id,
 						      commit->connector_type, tmds_hz);
 		if (commit->connector_type == NV_RS_KMS_CONN_HDMI) {
@@ -8456,6 +8606,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		    !(sor_proto == NVDISP_SOR_PROTO_DP_A || sor_proto == NVDISP_SOR_PROTO_DP_B) &&
 		    (kms_dp_pending_dsc_mask(dev) & commit->dpy_id) != 0U) {
 			if (!kms_dp_teardown_dsc_gsp(dev, commit->dpy_id)) {
+				if (adopted)
+					ca_restore_boot(dev, head, &boot);
+				else
+					hs->hw_boot_saved = false;
 				kms_dp_update_head_cleanup(hs, commit->dpy_id, 0U);
 				hs->hw_active = false;
 				hs->hw_dsc_enabled = false;
@@ -8585,6 +8739,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_detach_pending = false;
 		hs->hw_disable_cleanup_pending = false;
 		hs->hw_dpy_id = commit->dpy_id;
+		hs->hw_boot_saved = false;
 		kms_dp_update_head_cleanup(hs, 0U, commit->dpy_id);
 		{
 			u32 oh_idx;
@@ -8600,6 +8755,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 					if (!oh->hw_active && oh->hw_dpy_id == commit->dpy_id) {
 						oh->hw_disable_cleanup_pending = false;
 						oh->hw_dpy_id = 0;
+						oh->hw_boot_saved = false;
 					}
 				}
 			}
@@ -8673,11 +8829,6 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		u64 addr = is_vid ? (commit->primary_mem->vram_offset + commit->fb_offset)
 				  : (commit->primary_dma_addr + commit->fb_offset);
 
-		/* Never emit a Blackwell C9/CA VALID=1 surface descriptor pointing at DMA 0x0.
-		 * Video memory offset 0 is a valid address. */
-		if (dev->caps.window_channel_class >= 0xc97eU && !is_vid && addr == 0ULL)
-			goto out_cursor_imm;
-
 		if (is_bl) {
 			u32 log2_gobs = 4U;
 			if ((commit->fb_modifier >> 56) == 0x03ULL)
@@ -8750,7 +8901,6 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	}
 
 	/* 3. Update CursorImm PIO hotspot position if a hardware cursor is attached. */
-out_cursor_imm:
 	if (commit->cursor_mem && dev->cursor_ready[head] &&
 	    dev->caps.cursor_channel_class != 0)
 		kms_hw_cursor_imm_move(dev, head, commit->cursor_x, commit->cursor_y);
@@ -8797,6 +8947,10 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 		mutex_unlock(&nv_rs_kms_lock);
 	}
 	ret = kms_hw_commit_head(dev, commit, &wait_win_ctrl, &wait_win_put);
+	/* Pre-submission refusals must never return -ETIMEDOUT (reserved
+	 * exclusively for post-submission wait timeout below). */
+	if (ret == -ETIMEDOUT)
+		ret = -EIO;
 	win_off = hs->hw_win_off;
 	if (ret == 0) {
 		mutex_lock(&nv_rs_kms_lock);

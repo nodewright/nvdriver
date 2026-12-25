@@ -309,6 +309,11 @@ struct nv_rs_kms_ops {
 	void (*disown_memory)(struct nv_rs_kms_device *dev,
 			      struct nv_rs_kms_memory *mem);
 
+	/* Pre-submission refusals (e.g. -EBUSY, -EINVAL, -EIO before any Window
+	 * or Core surface submission is kicked off) never return -ETIMEDOUT.
+	 * -ETIMEDOUT is returned ONLY after hardware submission succeeded and
+	 * the post-submission nvdisp_pb_wait_idle() / nvdisp_win_wait_off()
+	 * wait timed out, so hardware may or may not have latched the new FBs. */
 	int (*commit_head)(struct nv_rs_kms_device *dev,
 			   const struct nv_rs_kms_head_commit *commit);
 	int (*move_cursor)(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y);
