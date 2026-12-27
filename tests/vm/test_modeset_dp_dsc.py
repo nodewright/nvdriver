@@ -1821,9 +1821,16 @@ typedef uint64_t u64;
 struct drm_device { int dummy; };
 struct drm_format_info { u32 format; };
 struct drm_framebuffer { const struct drm_format_info *format; };
-struct drm_plane_state { struct drm_framebuffer *fb; };
+struct drm_plane_state { struct drm_crtc *crtc; struct drm_framebuffer *fb; bool visible; };
 struct drm_plane { struct drm_plane_state *state; };
-struct drm_crtc { struct drm_device *dev; struct drm_plane *primary; };
+struct drm_crtc { struct drm_device *dev; struct drm_plane *primary, *cursor; };
+struct nv_rs_drm_crtc { int dummy; };
+struct nv_rs_gem_object { void *kms_mem; };
+struct nv_rs_drm_fb { struct nv_rs_gem_object *nv_gem; };
+static inline struct nv_rs_drm_crtc *to_nv_crtc(struct drm_crtc *c) { (void)c; return NULL; }
+static inline struct nv_rs_drm_fb *to_nv_fb(struct drm_framebuffer *fb) { (void)fb; static struct nv_rs_drm_fb f; return &f; }
+static inline bool nv_rs_fb_has_scanout_backing(struct drm_framebuffer *fb) { (void)fb; return false; }
+static inline bool nv_rs_crtc_uncertain_fb_cap_exceeded(struct nv_rs_drm_crtc *nc, struct drm_framebuffer *s, struct drm_framebuffer *c) { (void)nc; (void)s; (void)c; return false; }
 struct drm_connector_state { struct drm_crtc *crtc; };
 struct drm_connector { struct drm_device *dev; struct drm_connector_state *state; };
 struct drm_display_mode {
@@ -7388,6 +7395,1343 @@ int main(void) {{
                 check=True,
             )
             self._run_probe(probe, "kms_enable_vblank_updates_vblank_irq_armed", cwd=tmp)
+
+
+    def test_drm_hw_fb_retained_on_sor_veto_and_released_after_flip_or_teardown(self):
+        source = DRM_SOURCE.read_text(encoding="utf-8")
+        structs = "\n".join(
+            [
+                extract_block(source, "struct nv_rs_drm_uncertain_fb {", "};"),
+                extract_block(source, "struct nv_rs_drm_fb_batch {", "};"),
+            ]
+        )
+        funcs = "\n".join(
+            [
+                extract_function(source, "static void nv_rs_drm_fb_batch_push("),
+                extract_function(source, "static void nv_rs_drm_fb_batch_put("),
+                extract_function(source, "static void nv_rs_crtc_take_all_hw_fbs_locked("),
+                extract_function(source, "static void nv_rs_crtc_retire_fb_locked("),
+                extract_function(source, "static bool nv_rs_crtc_find_uncertain_fb_locked("),
+                extract_function(source, "static bool nv_rs_fb_has_scanout_backing("),
+                extract_function(source, "static bool nv_rs_crtc_uncertain_fb_cap_exceeded_locked("),
+                extract_function(source, "static bool nv_rs_crtc_uncertain_fb_cap_exceeded("),
+                extract_function(source, "static int nv_rs_crtc_atomic_check_kms("),
+                extract_function(source, "static void nv_rs_crtc_retain_uncertain_fb_locked("),
+                extract_function(source, "static void nv_rs_crtc_release_hw_fbs("),
+                extract_function(source, "static void nv_rs_crtc_atomic_disable_kms("),
+                extract_function(source, "static void nv_rs_crtc_atomic_disable("),
+                extract_function(source, "static void nv_rs_crtc_atomic_flush_kms("),
+                extract_function(source, "static void nv_rs_crtc_atomic_flush("),
+                extract_function(source, "static void nv_rs_crtc_destroy("),
+                extract_function(source, "static void nv_rs_atomic_commit_tail("),
+                extract_function(source, "static void nv_rs_drm_detach_kms("),
+            ]
+        )
+        harness = f"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int32_t s32;
+
+#define NV_RS_DRM_MAX_UNCERTAIN_FBS 16U
+#define NV_RS_DRM_UNCERTAIN_SLOTS   (NV_RS_DRM_MAX_UNCERTAIN_FBS * 2U)
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define NV_RS_KMS_MAX_HEADS 4U
+#define NV_RS_KMS_MAX_CONNECTORS 4U
+#define NV_RS_KMS_ELD_MAX_BYTES 96U
+#define NV_RS_GEM_DMABUF 1
+#define NV_RS_FLIP_COMMIT 0
+#define NV_RS_FLIP_FAIL 1
+#define DRM_FORMAT_MOD_INVALID 0ULL
+#define DRM_PLANE_COMMIT_ACTIVE_ONLY 1
+#define DMA_TO_DEVICE 1
+#ifndef ETIMEDOUT
+#define ETIMEDOUT 110
+#endif
+#define READ_ONCE(x) (x)
+#define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
+#define max_t(type, a, b) ((type)(a) > (type)(b) ? (type)(a) : (type)(b))
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+#define pr_warn_ratelimited(...) ((void)0)
+#define usleep_range(a, b) ((void)(a), (void)(b))
+#define spin_lock_irqsave(l, f) ((void)(l), (f) = 0UL)
+#define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
+#define wait_event(wq, cond) do {{ (void)(wq); assert(cond); }} while (0)
+#define synchronize_srcu(s) ((void)(s))
+static u32 g_warn_count = 0;
+#define WARN_ON_ONCE(cond) do {{ if (cond) g_warn_count++; }} while (0)
+
+struct mutex {{ int held; }};
+static void mutex_lock(struct mutex *m) {{ assert(m->held == 0); m->held = 1; }}
+static void mutex_unlock(struct mutex *m) {{ assert(m->held == 1); m->held = 0; }}
+struct completion {{ bool done; }};
+static inline bool completion_done(struct completion *c) {{ return c->done; }}
+struct drm_crtc_commit {{ struct completion flip_done; int refcount; }};
+static struct drm_crtc_commit *drm_crtc_commit_get(struct drm_crtc_commit *c) {{
+    assert(c && c->refcount > 0);
+    c->refcount++;
+    return c;
+}}
+static void drm_crtc_commit_put(struct drm_crtc_commit *c) {{
+    assert(c && c->refcount > 0);
+    c->refcount--;
+}}
+struct list_head {{ struct list_head *next, *prev; }};
+#define LIST_HEAD(name) struct list_head name = {{ &(name), &(name) }}
+static inline void INIT_LIST_HEAD(struct list_head *list) {{
+    list->next = list;
+    list->prev = list;
+}}
+static inline int list_empty(const struct list_head *head) {{
+    return head->next == head;
+}}
+static inline void list_add_tail(struct list_head *node, struct list_head *head) {{
+    struct list_head *prev = head->prev;
+    node->next = head;
+    node->prev = prev;
+    prev->next = node;
+    head->prev = node;
+}}
+static inline void list_del(struct list_head *entry) {{
+    entry->prev->next = entry->next;
+    entry->next->prev = entry->prev;
+    entry->next = NULL;
+    entry->prev = NULL;
+}}
+static inline void list_del_init(struct list_head *entry) {{
+    entry->prev->next = entry->next;
+    entry->next->prev = entry->prev;
+    INIT_LIST_HEAD(entry);
+}}
+static inline void list_move_tail(struct list_head *entry, struct list_head *head) {{
+    entry->prev->next = entry->next;
+    entry->next->prev = entry->prev;
+    list_add_tail(entry, head);
+}}
+static inline void list_splice_init(struct list_head *list, struct list_head *head) {{
+    if (!list_empty(list)) {{
+        struct list_head *first = list->next;
+        struct list_head *last = list->prev;
+        struct list_head *at = head->next;
+        first->prev = head;
+        head->next = first;
+        last->next = at;
+        at->prev = last;
+        INIT_LIST_HEAD(list);
+    }}
+}}
+#define list_entry(ptr, type, member) container_of(ptr, type, member)
+#define list_first_entry(ptr, type, member) list_entry((ptr)->next, type, member)
+#define list_next_entry(pos, member) list_entry((pos)->member.next, __typeof__(*(pos)), member)
+#define list_for_each_entry(pos, head, member) \
+    for (pos = list_first_entry(head, __typeof__(*(pos)), member); \
+         &pos->member != (head); \
+         pos = list_next_entry(pos, member))
+#define list_for_each_entry_safe(pos, n, head, member) \
+    for (pos = list_first_entry(head, __typeof__(*(pos)), member), \
+         n = list_next_entry(pos, member); \
+         &pos->member != (head); \
+         pos = n, n = list_next_entry(n, member))
+
+struct drm_format_info {{ u32 format; }};
+struct drm_framebuffer {{
+    struct {{ u32 id; }} base;
+    u32 width, height, pitches[4], offsets[4];
+    u64 modifier;
+    const struct drm_format_info *format;
+    int refcount;
+}};
+struct nv_rs_kms_memory {{ u64 handle_id; u8 is_vidmem; void *pages; }};
+struct scatterlist {{ int dummy; }};
+struct sg_table {{ u32 nents; struct scatterlist *sgl; }};
+struct nv_rs_gem_object {{
+    int kind;
+    struct sg_table *import_sgt, *fbdev_sgt;
+    struct nv_rs_kms_memory *kms_mem;
+    struct list_head dev_link;
+    bool kms_disowned, tracked;
+    int base;
+}};
+struct nv_rs_drm_fb {{
+    struct drm_framebuffer base;
+    struct nv_rs_gem_object *nv_gem;
+    bool has_modifier;
+}};
+static inline struct nv_rs_drm_fb *to_nv_fb(struct drm_framebuffer *fb) {{
+    return container_of(fb, struct nv_rs_drm_fb, base);
+}}
+struct drm_plane_state {{
+    struct drm_crtc *crtc;
+    struct drm_framebuffer *fb;
+    u32 src_x, src_y, src_w, src_h;
+    s32 crtc_x, crtc_y;
+    u32 crtc_w, crtc_h;
+    bool visible;
+}};
+struct drm_plane {{ struct drm_plane_state *state; }};
+struct drm_mode_modeinfo {{
+    u32 clock, hdisplay, hsync_start, hsync_end, htotal;
+    u32 vdisplay, vsync_start, vsync_end, vtotal, flags;
+}};
+struct drm_crtc_state {{
+    bool enable, active, async_flip;
+    struct drm_mode_modeinfo adjusted_mode;
+    void *event;
+    struct drm_crtc_commit *commit;
+}};
+struct drm_device {{ int event_lock; void *dev_private; }};
+struct drm_crtc {{
+    struct drm_device *dev;
+    struct drm_plane *primary, *cursor;
+    struct drm_crtc_state *state;
+    u32 index;
+}};
+struct nv_rs_drm_atomic_state;
+typedef struct nv_rs_drm_atomic_state nv_rs_drm_atomic_state_t;
+{structs}
+struct nv_rs_drm_crtc {{
+    struct drm_crtc base;
+    u32 head;
+    struct mutex cursor_lock;
+    u32 hw_cursor_fb_id;
+    struct drm_framebuffer *hw_scanout_fb;
+    struct drm_framebuffer *hw_cursor_fb;
+    struct nv_rs_drm_uncertain_fb uncertain_fbs[NV_RS_DRM_UNCERTAIN_SLOTS];
+}};
+static bool has_retiring_fb(const struct nv_rs_drm_crtc *nc, const struct drm_framebuffer *fb,
+                            const nv_rs_drm_atomic_state_t *commit) {{
+    size_t i;
+    for (i = 0U; i < NV_RS_DRM_UNCERTAIN_SLOTS; i++)
+        if (nc->uncertain_fbs[i].fb == fb && nc->uncertain_fbs[i].retire_commit == commit)
+            return true;
+    return false;
+}}
+static size_t count_uncertain_used(const struct nv_rs_drm_crtc *nc) {{
+    size_t i, n = 0U;
+    for (i = 0U; i < NV_RS_DRM_UNCERTAIN_SLOTS; i++)
+        if (nc->uncertain_fbs[i].fb)
+            n++;
+    return n;
+}}
+static size_t count_uncertain_active(const struct nv_rs_drm_crtc *nc) {{
+    size_t i, n = 0U;
+    for (i = 0U; i < NV_RS_DRM_UNCERTAIN_SLOTS; i++)
+        if (nc->uncertain_fbs[i].fb && nc->uncertain_fbs[i].retire_commit == NULL)
+            n++;
+    return n;
+}}
+static inline struct nv_rs_drm_crtc *to_nv_crtc(struct drm_crtc *crtc) {{
+    return container_of(crtc, struct nv_rs_drm_crtc, base);
+}}
+struct nv_rs_kms_connector_info {{ u32 dpy_id, type, sor_index; }};
+struct drm_connector_state {{ struct drm_crtc *crtc; }};
+struct drm_connector {{ struct drm_connector_state *state; }};
+struct nv_rs_drm_connector {{
+    struct drm_connector base;
+    struct nv_rs_kms_connector_info info;
+}};
+struct pci_dev {{ int dev; }};
+struct nv_rs_kms_device {{ int dummy; }};
+struct nv_rs_drm_device {{
+    struct drm_device *dev;
+    struct pci_dev *pdev;
+    struct nv_rs_kms_device *kms_dev;
+    u32 num_heads, num_connectors;
+    bool mode_config_inited;
+    struct mutex gem_lock;
+    struct list_head gem_list;
+    struct completion kms_detached;
+    int semsurf_cancels_wq;
+    struct nv_rs_drm_crtc crtcs[NV_RS_KMS_MAX_HEADS];
+    struct nv_rs_drm_connector connectors[NV_RS_KMS_MAX_CONNECTORS];
+}};
+static inline struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *dev) {{
+    return (struct nv_rs_drm_device *)dev->dev_private;
+}}
+struct nv_rs_kms_mode_timings {{
+    u32 pixel_clock_khz, hdisplay, hsync_start, hsync_end, htotal;
+    u32 vdisplay, vsync_start, vsync_end, vtotal, flags;
+}};
+struct nv_rs_kms_head_commit {{
+    u32 head, enable, tearing, dpy_id, connector_type, sor_index;
+    struct nv_rs_kms_mode_timings mode;
+    u32 fb_width, fb_height, src_x, src_y, src_w, src_h, fb_pitch, fb_format, fb_offset;
+    u64 fb_modifier, primary_dma_addr;
+    struct nv_rs_kms_memory *primary_mem, *cursor_mem;
+    s32 cursor_x, cursor_y;
+    u32 cursor_w, cursor_h;
+    u8 audio_eld[NV_RS_KMS_ELD_MAX_BYTES], audio_eld_len, audio_max_freq;
+}};
+struct nv_rs_drm_atomic_state {{
+    struct drm_device *dev;
+    struct drm_crtc_state *crtc_states[NV_RS_KMS_MAX_HEADS];
+    struct drm_framebuffer *cleanup_fbs[2];
+}};
+
+static int nv_rs_kms_srcu;
+static int g_srcu_depth = 0;
+static struct nv_rs_drm_device *g_nv_dev;
+static struct nv_rs_kms_device *nv_rs_kms_enter(struct nv_rs_drm_device *d, int *idx) {{
+    (void)d;
+    *idx = ++g_srcu_depth;
+    return READ_ONCE(d->kms_dev);
+}}
+static void nv_rs_kms_exit(int idx) {{
+    assert(idx == g_srcu_depth && g_srcu_depth > 0);
+    g_srcu_depth--;
+}}
+static struct drm_crtc *g_crtc;
+static int g_commit_head_rc = 0;
+static u32 g_commit_head_calls = 0;
+static u32 g_close_device_calls = 0;
+static u32 g_crtc_cleanup_calls = 0;
+static u32 g_trace_flip_calls = 0;
+static int g_last_trace_kind = -1;
+static int g_last_trace_rc = 0;
+static bool g_require_detached_before_put = false;
+static bool g_skip_commit_planes = false;
+static bool g_forbid_get_new_crtc_state = false;
+static struct drm_framebuffer *g_expected_retired_during_wait = NULL;
+static struct drm_framebuffer *g_expected_retired_cursor_during_wait = NULL;
+static void (*g_commit_hw_done_hook)(nv_rs_drm_atomic_state_t *s) = NULL;
+static void (*g_wait_for_flip_hook)(nv_rs_drm_atomic_state_t *s) = NULL;
+
+static int mock_commit_head(struct nv_rs_kms_device *kms, const struct nv_rs_kms_head_commit *c) {{
+    (void)kms; (void)c;
+    g_commit_head_calls++;
+    return g_commit_head_rc;
+}}
+static void mock_disown_memory(struct nv_rs_kms_device *kms, struct nv_rs_kms_memory *mem) {{ (void)kms; (void)mem; }}
+static void mock_close_device(struct nv_rs_kms_device *kms) {{ (void)kms; g_close_device_calls++; }}
+static struct {{
+    int (*commit_head)(struct nv_rs_kms_device *, const struct nv_rs_kms_head_commit *);
+    void (*disown_memory)(struct nv_rs_kms_device *, struct nv_rs_kms_memory *);
+    void (*close_device)(struct nv_rs_kms_device *);
+    int (*validate_mode)(struct nv_rs_kms_device *, u32, u32, u32, const struct nv_rs_kms_mode_timings *, u32);
+}} nv_kms = {{ mock_commit_head, mock_disown_memory, mock_close_device, NULL }};
+
+static bool drm_atomic_crtc_needs_modeset(const struct drm_crtc_state *cs) {{ (void)cs; return false; }}
+static bool nv_rs_drm_pclk_exceeds_31bit_limit(const struct nv_rs_drm_device *d, u32 clk) {{ (void)d; (void)clk; return false; }}
+static bool nv_rs_async_flip_fb_programmable(const struct nv_rs_drm_device *d, const struct drm_plane_state *ps) {{ (void)d; (void)ps; return true; }}
+static struct drm_plane_state *drm_atomic_get_new_plane_state(nv_rs_drm_atomic_state_t *s, struct drm_plane *p) {{ (void)s; return p ? p->state : NULL; }}
+static struct drm_plane_state *drm_atomic_get_old_plane_state(nv_rs_drm_atomic_state_t *s, struct drm_plane *p) {{ (void)s; return p ? p->state : NULL; }}
+static struct drm_connector_state *drm_atomic_get_new_connector_state(nv_rs_drm_atomic_state_t *s, struct drm_connector *c) {{ (void)s; return c ? c->state : NULL; }}
+static void nv_rs_drm_mode_to_kms_timings(const struct drm_mode_modeinfo *m, struct nv_rs_kms_mode_timings *t) {{ (void)m; memset(t, 0, sizeof(*t)); }}
+
+static void drm_framebuffer_get(struct drm_framebuffer *fb) {{
+    assert(fb->refcount > 0);
+    fb->refcount++;
+}}
+static void drm_framebuffer_put(struct drm_framebuffer *fb) {{
+    u32 h;
+    assert(g_srcu_depth == 0);
+    for (h = 0U; h < g_nv_dev->num_heads && h < NV_RS_KMS_MAX_HEADS; h++)
+        assert(g_nv_dev->crtcs[h].cursor_lock.held == 0);
+    if (g_require_detached_before_put) {{
+        assert(g_nv_dev->kms_detached.done);
+        assert(g_close_device_calls > 0U);
+    }}
+    assert(fb->refcount > 0);
+    fb->refcount--;
+}}
+static struct drm_crtc_state *drm_atomic_get_new_crtc_state(nv_rs_drm_atomic_state_t *s, struct drm_crtc *c) {{
+    assert(!g_forbid_get_new_crtc_state);
+    if (!s || !c || c->index >= NV_RS_KMS_MAX_HEADS)
+        return NULL;
+    return s->crtc_states[c->index];
+}}
+static void nv_rs_fill_commit_audio_eld(struct nv_rs_drm_connector *c, struct nv_rs_kms_head_commit *cm) {{ (void)c; (void)cm; }}
+static u64 sg_dma_address(struct scatterlist *s) {{ (void)s; return 0ULL; }}
+static void dma_sync_sgtable_for_device(int *d, struct sg_table *s, int dir) {{ (void)d; (void)s; (void)dir; }}
+static void nv_rs_trace_kms_flip(int k, u32 h, u64 id, int a, int rc) {{
+    (void)h; (void)id; (void)a;
+    g_trace_flip_calls++;
+    g_last_trace_kind = k;
+    g_last_trace_rc = rc;
+}}
+static void drm_crtc_send_vblank_event(struct drm_crtc *c, void *e) {{ (void)c; (void)e; }}
+static int drm_crtc_vblank_get(struct drm_crtc *c) {{ (void)c; return -EINVAL; }}
+static void drm_crtc_arm_vblank_event(struct drm_crtc *c, void *e) {{ (void)c; (void)e; }}
+static void drm_crtc_vblank_off(struct drm_crtc *c) {{ (void)c; }}
+static void drm_crtc_cleanup(struct drm_crtc *c) {{
+    struct nv_rs_drm_crtc *nc = to_nv_crtc(c);
+    assert(nc->hw_scanout_fb == NULL && nc->hw_cursor_fb == NULL);
+    assert(count_uncertain_used(nc) == 0U);
+    g_crtc_cleanup_calls++;
+}}
+static void drm_atomic_helper_commit_modeset_disables(struct drm_device *d, nv_rs_drm_atomic_state_t *s) {{ (void)d; (void)s; }}
+static void drm_atomic_helper_commit_modeset_enables(struct drm_device *d, nv_rs_drm_atomic_state_t *s) {{ (void)d; (void)s; }}
+static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc, nv_rs_drm_atomic_state_t *state);
+static void drm_atomic_helper_commit_planes(struct drm_device *d, nv_rs_drm_atomic_state_t *s, int f) {{
+    (void)d; (void)f;
+    if (!g_skip_commit_planes)
+        nv_rs_crtc_atomic_flush(g_crtc, s);
+}}
+static void drm_atomic_helper_fake_vblank(nv_rs_drm_atomic_state_t *s) {{ (void)s; }}
+static void drm_atomic_helper_commit_hw_done(nv_rs_drm_atomic_state_t *s) {{
+    if (g_commit_hw_done_hook) {{
+        void (*fn)(nv_rs_drm_atomic_state_t *) = g_commit_hw_done_hook;
+        g_commit_hw_done_hook = NULL;
+        fn(s);
+    }}
+}}
+static void drm_atomic_helper_wait_for_flip_done(struct drm_device *d, nv_rs_drm_atomic_state_t *s) {{
+    (void)d;
+    if (g_wait_for_flip_hook) {{
+        void (*fn)(nv_rs_drm_atomic_state_t *) = g_wait_for_flip_hook;
+        g_wait_for_flip_hook = NULL;
+        fn(s);
+    }}
+    if (g_expected_retired_during_wait) {{
+        assert(has_retiring_fb(&g_nv_dev->crtcs[0], g_expected_retired_during_wait, s));
+        assert(g_expected_retired_during_wait->refcount >= 1);
+    }}
+    if (g_expected_retired_cursor_during_wait) {{
+        assert(has_retiring_fb(&g_nv_dev->crtcs[0], g_expected_retired_cursor_during_wait, s));
+        assert(g_expected_retired_cursor_during_wait->refcount >= 1);
+    }}
+}}
+static void drm_atomic_helper_cleanup_planes(struct drm_device *d, nv_rs_drm_atomic_state_t *s) {{
+    (void)d;
+    if (s->cleanup_fbs[0]) drm_framebuffer_put(s->cleanup_fbs[0]);
+    if (s->cleanup_fbs[1]) drm_framebuffer_put(s->cleanup_fbs[1]);
+}}
+static void nv_rs_cancel_device_semsurf_fences(struct nv_rs_drm_device *d) {{ (void)d; }}
+static bool nv_rs_semsurf_cancels_idle(struct nv_rs_drm_device *d) {{ (void)d; return true; }}
+static void nv_rs_gem_zap_mappings(int *b) {{ (void)b; }}
+static void nv_rs_gem_release_kms(struct nv_rs_gem_object *g, struct nv_rs_kms_device *k) {{ (void)g; (void)k; }}
+static void complete_all(struct completion *c) {{ c->done = true; }}
+
+{funcs}
+
+static struct drm_plane_state *g_overlap_ps = NULL;
+static struct drm_plane_state *g_overlap_cs = NULL;
+static struct drm_framebuffer *g_overlap_fb2 = NULL;
+static struct drm_framebuffer *g_overlap_cur2 = NULL;
+static nv_rs_drm_atomic_state_t *g_overlap_state_b = NULL;
+static struct nv_rs_kms_device *g_overlap_kms = NULL;
+
+static void overlap_commit_b_flush(nv_rs_drm_atomic_state_t *state_a) {{
+    (void)state_a;
+    g_overlap_ps->fb = g_overlap_fb2;
+    g_overlap_cs->fb = g_overlap_cur2;
+    nv_rs_crtc_atomic_flush(g_crtc, g_overlap_state_b);
+}}
+
+static struct drm_crtc_state g_poisoned_crtc_state = {{
+    .commit = (struct drm_crtc_commit *)(uintptr_t)0xdeadbeefUL,
+}};
+static struct drm_crtc_commit *g_hw_done_drop_commit = NULL;
+static u32 g_hw_done_poison_idx = 0U;
+static bool g_wait_saw_commit_alive = false;
+
+static void hw_done_drop_and_poison(nv_rs_drm_atomic_state_t *s) {{
+    if (g_hw_done_drop_commit) {{
+        assert(g_hw_done_drop_commit->refcount == 2);
+        drm_crtc_commit_put(g_hw_done_drop_commit);
+    }}
+    s->crtc_states[g_hw_done_poison_idx] = &g_poisoned_crtc_state;
+    g_forbid_get_new_crtc_state = true;
+}}
+
+static void wait_verify_commit_alive(nv_rs_drm_atomic_state_t *s) {{
+    (void)s;
+    assert(g_hw_done_drop_commit && g_hw_done_drop_commit->refcount == 1);
+    g_wait_saw_commit_alive = true;
+}}
+
+int main(void) {{
+    struct nv_rs_drm_device nv_dev;
+    struct drm_device drm_dev;
+    struct nv_rs_kms_device kms;
+    struct drm_format_info fmt8 = {{ 0x34325258U }}, fmt10 = {{ 0x30335258U }};
+    struct nv_rs_kms_memory mem1 = {{ 1ULL, 1 }}, mem2 = {{ 2ULL, 1 }}, mem3 = {{ 3ULL, 1 }}, mem4 = {{ 4ULL, 1 }};
+    struct nv_rs_kms_memory cmem1 = {{ 11ULL, 1 }}, cmem2 = {{ 12ULL, 1 }}, cmem3 = {{ 13ULL, 1 }}, cmem4 = {{ 14ULL, 1 }};
+    struct nv_rs_gem_object gem1 = {{ .kms_mem = &mem1 }}, gem2 = {{ .kms_mem = &mem2 }}, gem3 = {{ .kms_mem = &mem3 }}, gem4 = {{ .kms_mem = &mem4 }};
+    struct nv_rs_gem_object cgem1 = {{ .kms_mem = &cmem1 }}, cgem2 = {{ .kms_mem = &cmem2 }}, cgem3 = {{ .kms_mem = &cmem3 }}, cgem4 = {{ .kms_mem = &cmem4 }};
+    struct nv_rs_drm_fb fb1 = {{ .base = {{ .base = {{ 1U }}, .width = 1920, .height = 1080, .format = &fmt8, .refcount = 2 }}, .nv_gem = &gem1 }};
+    struct nv_rs_drm_fb fb2 = {{ .base = {{ .base = {{ 2U }}, .width = 1920, .height = 1080, .format = &fmt10, .refcount = 1 }}, .nv_gem = &gem2 }};
+    struct nv_rs_drm_fb fb3 = {{ .base = {{ .base = {{ 3U }}, .width = 1920, .height = 1080, .format = &fmt8, .refcount = 1 }}, .nv_gem = &gem3 }};
+    struct nv_rs_drm_fb fb4 = {{ .base = {{ .base = {{ 4U }}, .width = 1920, .height = 1080, .format = &fmt8, .refcount = 1 }}, .nv_gem = &gem4 }};
+    struct nv_rs_drm_fb cur1 = {{ .base = {{ .base = {{ 101U }}, .width = 64, .height = 64, .refcount = 2 }}, .nv_gem = &cgem1 }};
+    struct nv_rs_drm_fb cur2 = {{ .base = {{ .base = {{ 102U }}, .width = 64, .height = 64, .refcount = 1 }}, .nv_gem = &cgem2 }};
+    struct nv_rs_drm_fb cur3 = {{ .base = {{ .base = {{ 103U }}, .width = 64, .height = 64, .refcount = 1 }}, .nv_gem = &cgem3 }};
+    struct nv_rs_drm_fb cur4 = {{ .base = {{ .base = {{ 104U }}, .width = 64, .height = 64, .refcount = 1 }}, .nv_gem = &cgem4 }};
+    struct drm_plane_state ps = {{ .crtc = &nv_dev.crtcs[0].base, .fb = &fb1.base, .visible = true }};
+    struct drm_plane_state cs = {{ .crtc = &nv_dev.crtcs[0].base, .fb = &cur1.base, .visible = true, .crtc_w = 64, .crtc_h = 64 }};
+    struct drm_plane primary = {{ .state = &ps }}, cursor = {{ .state = &cs }};
+    struct drm_crtc_commit commit_a = {{ .flip_done = {{ .done = true }}, .refcount = 1 }};
+    struct drm_crtc_commit commit_b = {{ .flip_done = {{ .done = true }}, .refcount = 1 }};
+    struct drm_crtc_state crtc_st = {{ .enable = true, .active = true, .commit = &commit_a, .adjusted_mode = {{ .clock = 148500, .hdisplay = 1920, .vdisplay = 1080 }} }};
+    struct drm_crtc_state crtc_st_b = {{ .enable = true, .active = true, .commit = &commit_b, .adjusted_mode = {{ .clock = 148500, .hdisplay = 1920, .vdisplay = 1080 }} }};
+    nv_rs_drm_atomic_state_t st, st_b;
+
+    memset(&nv_dev, 0, sizeof(nv_dev));
+    memset(&drm_dev, 0, sizeof(drm_dev));
+    memset(&kms, 0, sizeof(kms));
+    INIT_LIST_HEAD(&nv_dev.gem_list);
+    drm_dev.dev_private = &nv_dev;
+    nv_dev.dev = &drm_dev;
+    nv_dev.kms_dev = &kms;
+    nv_dev.num_heads = 1U;
+    nv_dev.mode_config_inited = true;
+    nv_dev.crtcs[0].head = 0U;
+    nv_dev.crtcs[0].base.dev = &drm_dev;
+    nv_dev.crtcs[0].base.index = 0U;
+    nv_dev.crtcs[0].base.primary = &primary;
+    nv_dev.crtcs[0].base.cursor = &cursor;
+    nv_dev.crtcs[0].base.state = &crtc_st;
+    g_nv_dev = &nv_dev;
+    g_crtc = &nv_dev.crtcs[0].base;
+
+    /* 1. Initial commit succeeds with fb1 + cur1: hardware holds 1 extra ref on each. */
+    memset(&st, 0, sizeof(st));
+    st.dev = &drm_dev;
+    st.crtc_states[0] = &crtc_st;
+    g_commit_head_rc = 0;
+    nv_rs_atomic_commit_tail(&st);
+    assert(nv_dev.crtcs[0].hw_scanout_fb == &fb1.base && nv_dev.crtcs[0].hw_cursor_fb == &cur1.base);
+    assert(nv_dev.crtcs[0].hw_cursor_fb_id == 101U);
+    assert(fb1.base.refcount == 3 && cur1.base.refcount == 3);
+    assert(count_uncertain_used(&nv_dev.crtcs[0]) == 0U && g_warn_count == 0U);
+
+    /* Simulate userspace dropping its DRM state + RMFB ref, leaving 1 hardware pin. */
+    fb1.base.refcount = 1;
+    cur1.base.refcount = 1;
+
+    /* 2. Surface replacement (8bpc->10bpc fb2 + cur2) rejected by SOR veto (-EBUSY across 3 tries):
+     * hw_scanout_fb/hw_cursor_fb MUST stay fb1/cur1 even after cleanup_planes drops fb2/cur2,
+     * hw_cursor_fb_id resets to 0, and uncertain_fbs stays empty (pre-submission refusal). */
+    ps.fb = &fb2.base;
+    cs.fb = &cur2.base;
+    st.cleanup_fbs[0] = &fb2.base;
+    st.cleanup_fbs[1] = &cur2.base;
+    g_commit_head_rc = -EBUSY;
+    g_commit_head_calls = 0;
+    nv_rs_atomic_commit_tail(&st);
+    assert(g_commit_head_calls == 3U);
+    assert(nv_dev.crtcs[0].hw_cursor_fb_id == 0U);
+    assert(nv_dev.crtcs[0].hw_scanout_fb == &fb1.base && nv_dev.crtcs[0].hw_cursor_fb == &cur1.base);
+    assert(count_uncertain_used(&nv_dev.crtcs[0]) == 0U);
+    assert(fb1.base.refcount == 1 && cur1.base.refcount == 1);
+    assert(fb2.base.refcount == 0 && cur2.base.refcount == 0);
+    assert(g_warn_count == 0U);
+
+    /* 3. Subsequent succeeding commit (fb3 + cur3): fb1/cur1 are staged in uncertain_fbs[]
+     * tagged with &st across wait_for_flip_done, then released ONLY AFTER confirmed flip_done. */
+    fb2.base.refcount = 1;
+    cur2.base.refcount = 1;
+    ps.fb = &fb3.base;
+    cs.fb = &cur3.base;
+    st.cleanup_fbs[0] = NULL;
+    st.cleanup_fbs[1] = NULL;
+    g_commit_head_rc = 0;
+    g_expected_retired_during_wait = &fb1.base;
+    g_expected_retired_cursor_during_wait = &cur1.base;
+    nv_rs_atomic_commit_tail(&st);
+    g_expected_retired_during_wait = NULL;
+    g_expected_retired_cursor_during_wait = NULL;
+    assert(nv_dev.crtcs[0].hw_scanout_fb == &fb3.base && nv_dev.crtcs[0].hw_cursor_fb == &cur3.base);
+    assert(count_uncertain_used(&nv_dev.crtcs[0]) == 0U);
+    assert(nv_dev.crtcs[0].hw_cursor_fb_id == 103U);
+    assert(fb1.base.refcount == 0 && cur1.base.refcount == 0);
+    assert(fb3.base.refcount == 2 && cur3.base.refcount == 2);
+    fb3.base.refcount = 1;
+    cur3.base.refcount = 1;
+
+    /* 4. Overlapping commit ordering:
+     * Commit A completes wait_for_flip_done, then Commit B runs atomic_flush (retiring fb3/cur3
+     * with retire_commit = &st_b). Commit A's retirement loop MUST NOT drop B's retired
+     * FBs; only Commit B's retirement loop drops them. */
+    fb1.base.refcount = 1;
+    cur1.base.refcount = 1;
+    memset(&st_b, 0, sizeof(st_b));
+    st_b.dev = &drm_dev;
+    st_b.crtc_states[0] = &crtc_st_b;
+    ps.fb = &fb3.base;
+    cs.fb = &cur3.base;
+    g_overlap_ps = &ps;
+    g_overlap_cs = &cs;
+    g_overlap_fb2 = &fb1.base;
+    g_overlap_cur2 = &cur1.base;
+    g_overlap_state_b = &st_b;
+    g_overlap_kms = &kms;
+    g_wait_for_flip_hook = overlap_commit_b_flush;
+    nv_rs_atomic_commit_tail(&st);
+    assert(nv_dev.crtcs[0].hw_scanout_fb == &fb1.base && nv_dev.crtcs[0].hw_cursor_fb == &cur1.base);
+    assert(has_retiring_fb(&nv_dev.crtcs[0], &fb3.base, &st_b));
+    assert(has_retiring_fb(&nv_dev.crtcs[0], &cur3.base, &st_b));
+    assert(fb3.base.refcount == 1 && cur3.base.refcount == 1);
+    assert(fb1.base.refcount == 2 && cur1.base.refcount == 2);
+    g_skip_commit_planes = true;
+    nv_rs_atomic_commit_tail(&st_b);
+    g_skip_commit_planes = false;
+    assert(count_uncertain_used(&nv_dev.crtcs[0]) == 0U);
+    assert(fb3.base.refcount == 0 && cur3.base.refcount == 0);
+    fb1.base.refcount = 1;
+    cur1.base.refcount = 1;
+
+    /* 4b. Overlapping commits A (fb3->fb4) and B (fb4->fb1) before A's flip_done:
+     * B MUST NOT release A's retired fb3/cur3 in atomic_flush; A retains fb3/cur3
+     * until A's confirmed tail runs, and B retains fb4/cur4 until B's confirmed tail runs. */
+    fb3.base.refcount = 1; cur3.base.refcount = 1;
+    fb4.base.refcount = 1; cur4.base.refcount = 1;
+    nv_dev.crtcs[0].hw_scanout_fb = &fb3.base;
+    nv_dev.crtcs[0].hw_cursor_fb = &cur3.base;
+    ps.fb = &fb4.base; cs.fb = &cur4.base;
+    g_overlap_ps = &ps; g_overlap_cs = &cs;
+    g_overlap_fb2 = &fb1.base; g_overlap_cur2 = &cur1.base;
+    g_overlap_state_b = &st_b; g_overlap_kms = &kms;
+    g_wait_for_flip_hook = overlap_commit_b_flush;
+    nv_rs_atomic_commit_tail(&st);
+    assert(g_srcu_depth == 0);
+    assert(fb3.base.refcount == 0 && cur3.base.refcount == 0);
+    assert(nv_dev.crtcs[0].hw_scanout_fb == &fb1.base && nv_dev.crtcs[0].hw_cursor_fb == &cur1.base);
+    assert(has_retiring_fb(&nv_dev.crtcs[0], &fb4.base, &st_b));
+    assert(has_retiring_fb(&nv_dev.crtcs[0], &cur4.base, &st_b));
+    assert(fb4.base.refcount == 2 && cur4.base.refcount == 2);
+    g_skip_commit_planes = true;
+    nv_rs_atomic_commit_tail(&st_b);
+    g_skip_commit_planes = false;
+    assert(count_uncertain_used(&nv_dev.crtcs[0]) == 0U);
+    assert(fb4.base.refcount == 1 && cur4.base.refcount == 1);
+    fb1.base.refcount = 1;
+    cur1.base.refcount = 1;
+
+    /* 4c. Same overlap checked directly between flush A, flush B, tail B, tail A:
+     * neither flush drops any FB, tail B puts only B's retired fb4/cur4 while fb3/cur3
+     * stay pinned until tail A confirms flip_done. */
+    fb3.base.refcount = 1; cur3.base.refcount = 1;
+    fb4.base.refcount = 1; cur4.base.refcount = 1;
+    nv_dev.crtcs[0].hw_scanout_fb = &fb3.base;
+    nv_dev.crtcs[0].hw_cursor_fb = &cur3.base;
+    ps.fb = &fb4.base; cs.fb = &cur4.base;
+    nv_rs_crtc_atomic_flush(g_crtc, &st);
+    ps.fb = &fb1.base; cs.fb = &cur1.base;
+    nv_rs_crtc_atomic_flush(g_crtc, &st_b);
+    assert(fb3.base.refcount == 1 && cur3.base.refcount == 1);
+    assert(fb4.base.refcount == 2 && cur4.base.refcount == 2);
+    assert(count_uncertain_used(&nv_dev.crtcs[0]) == 4U);
+    g_skip_commit_planes = true;
+    nv_rs_atomic_commit_tail(&st_b);
+    assert(fb4.base.refcount == 1 && cur4.base.refcount == 1);
+    assert(fb3.base.refcount == 1 && cur3.base.refcount == 1);
+    assert(count_uncertain_used(&nv_dev.crtcs[0]) == 2U);
+    nv_rs_atomic_commit_tail(&st);
+    g_skip_commit_planes = false;
+    assert(fb3.base.refcount == 0 && cur3.base.refcount == 0);
+    assert(count_uncertain_used(&nv_dev.crtcs[0]) == 0U);
+    fb1.base.refcount = 1;
+    cur1.base.refcount = 1;
+
+    /* 4d. wait_for_flip_done() timeout (flip_done.done == false): tail puts ZERO FBs and
+     * demotes both retired hw_*_fb and previously uncertain FBs to retire_commit == NULL;
+     * a later commit with confirmed flip_done drains all of them. */
+    fb2.base.refcount = 1; cur2.base.refcount = 1;
+    ps.fb = &fb2.base; cs.fb = &cur2.base;
+    st.cleanup_fbs[0] = &fb2.base; st.cleanup_fbs[1] = &cur2.base;
+    g_commit_head_rc = -ETIMEDOUT;
+    nv_rs_atomic_commit_tail(&st);
+    assert(count_uncertain_active(&nv_dev.crtcs[0]) == 2U);
+    st.cleanup_fbs[0] = NULL; st.cleanup_fbs[1] = NULL;
+    commit_a.flip_done.done = false;
+    ps.fb = &fb3.base; cs.fb = &cur3.base;
+    fb3.base.refcount = 1; cur3.base.refcount = 1;
+    g_commit_head_rc = 0;
+    nv_rs_atomic_commit_tail(&st);
+    assert(fb1.base.refcount == 1 && cur1.base.refcount == 1);
+    assert(fb2.base.refcount == 1 && cur2.base.refcount == 1);
+    assert(fb3.base.refcount == 2 && cur3.base.refcount == 2);
+    fb3.base.refcount = 1; cur3.base.refcount = 1;
+    assert(count_uncertain_used(&nv_dev.crtcs[0]) == 4U);
+    assert(count_uncertain_active(&nv_dev.crtcs[0]) == 4U);
+    /* Defensive NULL crtc_state->commit also retains instead of releasing. */
+    crtc_st.commit = NULL;
+    ps.fb = &fb4.base; cs.fb = &cur4.base;
+    fb4.base.refcount = 1; cur4.base.refcount = 1;
+    nv_rs_atomic_commit_tail(&st);
+    assert(fb1.base.refcount == 1 && cur1.base.refcount == 1);
+    assert(fb2.base.refcount == 1 && cur2.base.refcount == 1);
+    assert(fb3.base.refcount == 1 && cur3.base.refcount == 1);
+    assert(fb4.base.refcount == 2 && cur4.base.refcount == 2);
+    fb4.base.refcount = 1; cur4.base.refcount = 1;
+    assert(count_uncertain_used(&nv_dev.crtcs[0]) == 6U);
+    assert(count_uncertain_active(&nv_dev.crtcs[0]) == 6U);
+    crtc_st.commit = &commit_a;
+    commit_a.flip_done.done = true;
+    /* Confirmed commit drains all 6 active-uncertain FBs plus leaves fb4/cur4 live. */
+    fb1.base.refcount = 1; cur1.base.refcount = 1;
+    nv_rs_atomic_commit_tail(&st_b);
+    assert(fb1.base.refcount == 0 && cur1.base.refcount == 0);
+    assert(fb2.base.refcount == 0 && cur2.base.refcount == 0);
+    assert(fb3.base.refcount == 0 && cur3.base.refcount == 0);
+    assert(fb4.base.refcount == 1 && cur4.base.refcount == 1);
+    assert(count_uncertain_used(&nv_dev.crtcs[0]) == 0U);
+    nv_rs_crtc_atomic_disable(g_crtc, &st);
+    assert(fb4.base.refcount == 0 && cur4.base.refcount == 0);
+    fb1.base.refcount = 1; cur1.base.refcount = 1;
+    nv_dev.crtcs[0].hw_scanout_fb = &fb1.base;
+    nv_dev.crtcs[0].hw_cursor_fb = &cur1.base;
+
+    /* 5. Post-submission -ETIMEDOUT retention + subsequent pre-submission -EBUSY/-EIO
+     * refusals + release only after a later commit_rc == 0 completes wait_for_flip_done. */
+    ps.fb = &fb2.base;
+    cs.fb = &cur2.base;
+    fb2.base.refcount = 1;
+    cur2.base.refcount = 1;
+    st.cleanup_fbs[0] = &fb2.base;
+    st.cleanup_fbs[1] = &cur2.base;
+    g_commit_head_rc = -ETIMEDOUT;
+    g_commit_head_calls = 0U;
+    nv_rs_atomic_commit_tail(&st);
+    assert(g_commit_head_calls == 1U);
+    assert(READ_ONCE(nv_dev.crtcs[0].hw_cursor_fb_id) == 0U);
+    /* Old hardware buffers preserved AND timed-out buffers retained in uncertain_fbs! */
+    assert(nv_dev.crtcs[0].hw_scanout_fb == &fb1.base && fb1.base.refcount == 1);
+    assert(nv_dev.crtcs[0].hw_cursor_fb == &cur1.base && cur1.base.refcount == 1);
+    assert(fb2.base.refcount == 1 && cur2.base.refcount == 1);
+    assert(count_uncertain_used(&nv_dev.crtcs[0]) == 2U && count_uncertain_active(&nv_dev.crtcs[0]) == 2U);
+
+    /* Retrying the exact same timed-out FB2/CUR2 does not duplicate slots. */
+    st.cleanup_fbs[0] = NULL;
+    st.cleanup_fbs[1] = NULL;
+    nv_rs_atomic_commit_tail(&st);
+    assert(count_uncertain_used(&nv_dev.crtcs[0]) == 2U && fb2.base.refcount == 1 && cur2.base.refcount == 1);
+
+    /* Subsequent pre-submission -EBUSY and -EIO refusals preserve both old hw_*_fb
+     * and uncertain_fbs, without adding the refused commit's FBs. */
+    fb3.base.refcount = 1;
+    cur3.base.refcount = 1;
+    ps.fb = &fb3.base;
+    cs.fb = &cur3.base;
+    st.cleanup_fbs[0] = &fb3.base;
+    st.cleanup_fbs[1] = &cur3.base;
+    g_commit_head_rc = -EBUSY;
+    nv_rs_atomic_commit_tail(&st);
+    assert(READ_ONCE(nv_dev.crtcs[0].hw_cursor_fb_id) == 0U);
+    assert(fb1.base.refcount == 1 && cur1.base.refcount == 1);
+    assert(fb2.base.refcount == 1 && cur2.base.refcount == 1);
+    assert(fb3.base.refcount == 0 && cur3.base.refcount == 0);
+    assert(count_uncertain_used(&nv_dev.crtcs[0]) == 2U);
+
+    fb3.base.refcount = 1;
+    cur3.base.refcount = 1;
+    g_commit_head_rc = -EIO;
+    nv_rs_atomic_commit_tail(&st);
+    assert(fb1.base.refcount == 1 && cur1.base.refcount == 1);
+    assert(fb2.base.refcount == 1 && cur2.base.refcount == 1);
+    assert(fb3.base.refcount == 0 && cur3.base.refcount == 0);
+    assert(count_uncertain_used(&nv_dev.crtcs[0]) == 2U);
+
+    /* Later commit_rc == 0 with fb4/cur4 retains fb1/cur1 + fb2/cur2 across
+     * wait_for_flip_done, then releases all of them cleanly afterward. */
+    fb4.base.refcount = 1;
+    cur4.base.refcount = 1;
+    ps.fb = &fb4.base;
+    cs.fb = &cur4.base;
+    st.cleanup_fbs[0] = NULL;
+    st.cleanup_fbs[1] = NULL;
+    g_commit_head_rc = 0;
+    g_expected_retired_during_wait = &fb1.base;
+    g_expected_retired_cursor_during_wait = &cur1.base;
+    nv_rs_atomic_commit_tail(&st);
+    g_expected_retired_during_wait = NULL;
+    g_expected_retired_cursor_during_wait = NULL;
+    assert(nv_dev.crtcs[0].hw_scanout_fb == &fb4.base && nv_dev.crtcs[0].hw_cursor_fb == &cur4.base);
+    assert(fb1.base.refcount == 0 && cur1.base.refcount == 0);
+    assert(fb2.base.refcount == 0 && cur2.base.refcount == 0);
+    assert(count_uncertain_used(&nv_dev.crtcs[0]) == 0U);
+    assert(fb4.base.refcount == 2 && cur4.base.refcount == 2);
+    fb4.base.refcount = 1;
+    cur4.base.refcount = 1;
+
+    /* 6. Consecutive -ETIMEDOUT commits (FB4 -> FB2 -ETIMEDOUT -> FB3 -ETIMEDOUT -> FB1 rc == 0)
+     * with zero leaks and zero premature puts. */
+    fb2.base.refcount = 1; cur2.base.refcount = 1;
+    ps.fb = &fb2.base; cs.fb = &cur2.base;
+    st.cleanup_fbs[0] = &fb2.base; st.cleanup_fbs[1] = &cur2.base;
+    g_commit_head_rc = -ETIMEDOUT;
+    nv_rs_atomic_commit_tail(&st);
+    assert(fb4.base.refcount == 1 && cur4.base.refcount == 1);
+    assert(fb2.base.refcount == 1 && cur2.base.refcount == 1);
+    assert(count_uncertain_used(&nv_dev.crtcs[0]) == 2U);
+
+    fb3.base.refcount = 1; cur3.base.refcount = 1;
+    ps.fb = &fb3.base; cs.fb = &cur3.base;
+    st.cleanup_fbs[0] = &fb3.base; st.cleanup_fbs[1] = &cur3.base;
+    g_commit_head_rc = -ETIMEDOUT;
+    nv_rs_atomic_commit_tail(&st);
+    assert(fb4.base.refcount == 1 && cur4.base.refcount == 1);
+    assert(fb2.base.refcount == 1 && cur2.base.refcount == 1);
+    assert(fb3.base.refcount == 1 && cur3.base.refcount == 1);
+    assert(count_uncertain_used(&nv_dev.crtcs[0]) == 4U);
+
+    fb1.base.refcount = 1; cur1.base.refcount = 1;
+    ps.fb = &fb1.base; cs.fb = &cur1.base;
+    st.cleanup_fbs[0] = NULL; st.cleanup_fbs[1] = NULL;
+    g_commit_head_rc = 0;
+    nv_rs_atomic_commit_tail(&st);
+    assert(fb4.base.refcount == 0 && cur4.base.refcount == 0);
+    assert(fb2.base.refcount == 0 && cur2.base.refcount == 0);
+    assert(fb3.base.refcount == 0 && cur3.base.refcount == 0);
+    assert(count_uncertain_used(&nv_dev.crtcs[0]) == 0U);
+    assert(fb1.base.refcount == 2 && cur1.base.refcount == 2);
+    fb1.base.refcount = 1;
+    cur1.base.refcount = 1;
+
+    /* 7. atomic_disable_kms retains hw_*_fb and uncertain_fbs on rc != 0 and drains all on rc == 0. */
+    fb2.base.refcount = 1;
+    ps.fb = &fb2.base; cs.fb = NULL;
+    st.cleanup_fbs[0] = &fb2.base; st.cleanup_fbs[1] = NULL;
+    g_commit_head_rc = -ETIMEDOUT;
+    nv_rs_atomic_commit_tail(&st);
+    assert(fb1.base.refcount == 1 && cur1.base.refcount == 1 && fb2.base.refcount == 1);
+    assert(count_uncertain_used(&nv_dev.crtcs[0]) == 1U);
+
+    g_commit_head_rc = -EBUSY;
+    nv_rs_crtc_atomic_disable(g_crtc, &st);
+    assert(nv_dev.crtcs[0].hw_scanout_fb == &fb1.base && fb1.base.refcount == 1);
+    assert(nv_dev.crtcs[0].hw_cursor_fb == &cur1.base && cur1.base.refcount == 1);
+    assert(fb2.base.refcount == 1 && count_uncertain_used(&nv_dev.crtcs[0]) == 1U);
+    g_commit_head_rc = 0;
+    nv_rs_crtc_atomic_disable(g_crtc, &st);
+    assert(g_srcu_depth == 0);
+    assert(nv_dev.crtcs[0].hw_scanout_fb == NULL && fb1.base.refcount == 0);
+    assert(nv_dev.crtcs[0].hw_cursor_fb == NULL && cur1.base.refcount == 0);
+    assert(fb2.base.refcount == 0 && count_uncertain_used(&nv_dev.crtcs[0]) == 0U);
+
+    /* 8. detach_kms clears and puts hw_*_fb + uncertain_fbs strictly after complete_all + close_device. */
+    fb1.base.refcount = 1;
+    cur1.base.refcount = 1;
+    fb2.base.refcount = 1;
+    ps.fb = &fb2.base; cs.fb = NULL;
+    st.cleanup_fbs[0] = &fb2.base; st.cleanup_fbs[1] = NULL;
+    nv_dev.crtcs[0].hw_scanout_fb = &fb1.base;
+    nv_dev.crtcs[0].uncertain_fbs[0].fb = &cur1.base;
+    nv_dev.crtcs[0].uncertain_fbs[0].retire_commit = &st_b;
+    g_commit_head_rc = -ETIMEDOUT;
+    nv_rs_atomic_commit_tail(&st);
+    assert(fb2.base.refcount == 1 && cur1.base.refcount == 1 && count_uncertain_used(&nv_dev.crtcs[0]) == 2U);
+    g_require_detached_before_put = true;
+    nv_rs_drm_detach_kms(&nv_dev);
+    g_require_detached_before_put = false;
+    assert(nv_dev.kms_detached.done && g_close_device_calls == 1U);
+    assert(fb1.base.refcount == 0 && cur1.base.refcount == 0 && fb2.base.refcount == 0);
+    assert(count_uncertain_used(&nv_dev.crtcs[0]) == 0U);
+
+    /* 9. atomic_disable(kms == NULL) keeps hw_*_fb and uncertain_fbs intact
+     * for final teardown in nv_rs_drm_detach_kms. (Zero heap allocations!) */
+    nv_dev.kms_dev = NULL;
+    nv_dev.kms_detached.done = false;
+    g_close_device_calls = 0U;
+    fb1.base.refcount = 1;
+    cur1.base.refcount = 1;
+    fb2.base.refcount = 1;
+    nv_dev.crtcs[0].hw_scanout_fb = &fb1.base;
+    nv_dev.crtcs[0].hw_cursor_fb = &cur1.base;
+    nv_dev.crtcs[0].uncertain_fbs[0].fb = &fb2.base;
+    nv_dev.crtcs[0].uncertain_fbs[0].retire_commit = NULL;
+    nv_rs_crtc_atomic_disable(g_crtc, &st);
+    nv_dev.kms_dev = &kms;
+    assert(g_srcu_depth == 0);
+    assert(nv_dev.crtcs[0].hw_scanout_fb == &fb1.base && fb1.base.refcount == 1);
+    assert(nv_dev.crtcs[0].hw_cursor_fb == &cur1.base && cur1.base.refcount == 1);
+    assert(count_uncertain_used(&nv_dev.crtcs[0]) == 1U && fb2.base.refcount == 1);
+    g_require_detached_before_put = true;
+    nv_rs_drm_detach_kms(&nv_dev);
+    g_require_detached_before_put = false;
+    assert(fb1.base.refcount == 0 && cur1.base.refcount == 0 && fb2.base.refcount == 0);
+    assert(count_uncertain_used(&nv_dev.crtcs[0]) == 0U);
+
+    /* 10. Degraded-head uncertain_fbs cap (NV_RS_DRM_MAX_UNCERTAIN_FBS = 16U),
+     * invisible-cursor admission at cap, and inline NV_RS_DRM_UNCERTAIN_SLOTS (32U) saturation:
+     * 16 consecutive distinct -ETIMEDOUT FBs are retained without eviction,
+     * the 17th distinct FB (and a visible fresh cursor) are refused with -EBUSY,
+     * an invisible fresh cursor reusing hw_scanout_fb IS admitted at the 16-entry cap,
+     * retiring slots do not count toward the active cap while total slot saturation
+     * refuses cleanly until drained. */
+    {{
+        struct nv_rs_kms_memory cap_mems[NV_RS_DRM_MAX_UNCERTAIN_FBS + 1U];
+        struct nv_rs_gem_object cap_gems[NV_RS_DRM_MAX_UNCERTAIN_FBS + 1U];
+        struct nv_rs_drm_fb cap_fbs[NV_RS_DRM_MAX_UNCERTAIN_FBS + 1U];
+        struct nv_rs_kms_memory sat_mems[NV_RS_DRM_MAX_UNCERTAIN_FBS];
+        struct nv_rs_gem_object sat_gems[NV_RS_DRM_MAX_UNCERTAIN_FBS];
+        struct nv_rs_drm_fb sat_fbs[NV_RS_DRM_MAX_UNCERTAIN_FBS];
+        u32 j;
+
+        nv_dev.kms_dev = &kms;
+        nv_dev.kms_detached.done = false;
+        g_close_device_calls = 0U;
+        fb1.base.refcount = 1;
+        ps.fb = &fb1.base;
+        cs.fb = NULL;
+        st.cleanup_fbs[0] = NULL;
+        st.cleanup_fbs[1] = NULL;
+        g_commit_head_rc = 0;
+        nv_rs_atomic_commit_tail(&st);
+        fb1.base.refcount = 1;
+
+        memset(cap_mems, 0, sizeof(cap_mems));
+        memset(cap_gems, 0, sizeof(cap_gems));
+        memset(cap_fbs, 0, sizeof(cap_fbs));
+        for (j = 0U; j < NV_RS_DRM_MAX_UNCERTAIN_FBS + 1U; j++) {{
+            cap_mems[j].handle_id = 1000ULL + j;
+            cap_mems[j].is_vidmem = 1;
+            cap_gems[j].kms_mem = &cap_mems[j];
+            cap_fbs[j].base.base.id = 1000U + j;
+            cap_fbs[j].base.width = 1920;
+            cap_fbs[j].base.height = 1080;
+            cap_fbs[j].base.format = &fmt8;
+            cap_fbs[j].base.refcount = 1;
+            cap_fbs[j].nv_gem = &cap_gems[j];
+        }}
+        memset(sat_mems, 0, sizeof(sat_mems));
+        memset(sat_gems, 0, sizeof(sat_gems));
+        memset(sat_fbs, 0, sizeof(sat_fbs));
+        for (j = 0U; j < NV_RS_DRM_MAX_UNCERTAIN_FBS; j++) {{
+            sat_mems[j].handle_id = 2000ULL + j;
+            sat_mems[j].is_vidmem = 1;
+            sat_gems[j].kms_mem = &sat_mems[j];
+            sat_fbs[j].base.base.id = 2000U + j;
+            sat_fbs[j].base.width = 1920;
+            sat_fbs[j].base.height = 1080;
+            sat_fbs[j].base.format = &fmt8;
+            sat_fbs[j].base.refcount = 1;
+            sat_fbs[j].nv_gem = &sat_gems[j];
+        }}
+
+        g_commit_head_rc = -ETIMEDOUT;
+        for (j = 0U; j < NV_RS_DRM_MAX_UNCERTAIN_FBS; j++) {{
+            ps.fb = &cap_fbs[j].base;
+            st.cleanup_fbs[0] = &cap_fbs[j].base;
+            g_commit_head_calls = 0U;
+            nv_rs_atomic_commit_tail(&st);
+            assert(g_commit_head_calls == 1U);
+            assert(count_uncertain_used(&nv_dev.crtcs[0]) == j + 1U);
+            assert(count_uncertain_active(&nv_dev.crtcs[0]) == j + 1U);
+            assert(cap_fbs[j].base.refcount == 1);
+        }}
+        assert(fb1.base.refcount == 1);
+
+        /* 17th distinct FB is refused in atomic_check_kms AND pre-submission in flush with -EBUSY,
+         * while need_nodes == 0U and CRTC disable remain admitted in atomic_check_kms. */
+        ps.fb = &cap_fbs[NV_RS_DRM_MAX_UNCERTAIN_FBS].base;
+        assert(nv_rs_crtc_atomic_check_kms(g_crtc, &st, &kms) == -EBUSY);
+        crtc_st.enable = false;
+        assert(nv_rs_crtc_atomic_check_kms(g_crtc, &st, &kms) == 0);
+        crtc_st.enable = true;
+        ps.fb = &fb1.base;
+        assert(nv_rs_crtc_atomic_check_kms(g_crtc, &st, &kms) == 0);
+
+        /* At the 16-entry cap, reusing hw_scanout_fb with a fresh VISIBLE cursor is refused
+         * (-EBUSY), whereas reusing hw_scanout_fb with a fresh INVISIBLE cursor (cs.visible=false)
+         * is admitted by atomic_check_kms AND executes commit_head cleanly. */
+        cur2.base.refcount = 1;
+        cs.fb = &cur2.base;
+        cs.crtc = g_crtc;
+        cs.visible = true;
+        assert(nv_rs_crtc_atomic_check_kms(g_crtc, &st, &kms) == -EBUSY);
+        cs.visible = false;
+        assert(nv_rs_crtc_atomic_check_kms(g_crtc, &st, &kms) == 0);
+        g_commit_head_rc = -EBUSY;
+        g_commit_head_calls = 0U;
+        nv_rs_crtc_atomic_flush(g_crtc, &st);
+        assert(g_commit_head_calls == 3U);
+        assert(count_uncertain_active(&nv_dev.crtcs[0]) == NV_RS_DRM_MAX_UNCERTAIN_FBS);
+        cs.fb = NULL;
+        cs.visible = true;
+
+        ps.fb = &cap_fbs[NV_RS_DRM_MAX_UNCERTAIN_FBS].base;
+        st.cleanup_fbs[0] = &cap_fbs[NV_RS_DRM_MAX_UNCERTAIN_FBS].base;
+        g_commit_head_rc = 0;
+        g_commit_head_calls = 0U;
+        g_trace_flip_calls = 0U;
+        g_last_trace_kind = -1;
+        g_last_trace_rc = 0;
+        nv_rs_atomic_commit_tail(&st);
+        assert(g_commit_head_calls == 0U);
+        assert(g_trace_flip_calls == 1U && g_last_trace_kind == NV_RS_FLIP_FAIL && g_last_trace_rc == -EBUSY);
+        assert(cap_fbs[NV_RS_DRM_MAX_UNCERTAIN_FBS].base.refcount == 0);
+        assert(count_uncertain_used(&nv_dev.crtcs[0]) == NV_RS_DRM_MAX_UNCERTAIN_FBS);
+        for (j = 0U; j < NV_RS_DRM_MAX_UNCERTAIN_FBS; j++)
+            assert(cap_fbs[j].base.refcount == 1);
+        assert(fb1.base.refcount == 1);
+
+        /* Recovery commit (need_nodes == 0U) stamps all 16 entries retiring; a pipelined healthy
+         * Commit B with the 17th fresh FB MUST NOT be blocked by those retiring entries in either
+         * atomic_check_kms or atomic_flush, and A's tail drains only the 16 retiring entries. */
+        cap_fbs[NV_RS_DRM_MAX_UNCERTAIN_FBS].base.refcount = 1;
+        ps.fb = &fb1.base;
+        st.cleanup_fbs[0] = NULL;
+        g_commit_head_rc = 0;
+        g_commit_head_calls = 0U;
+        g_trace_flip_calls = 0U;
+        nv_rs_crtc_atomic_flush(g_crtc, &st);
+        assert(g_commit_head_calls == 1U && g_last_trace_kind == NV_RS_FLIP_COMMIT && g_last_trace_rc == 0);
+        ps.fb = &cap_fbs[NV_RS_DRM_MAX_UNCERTAIN_FBS].base;
+        assert(nv_rs_crtc_atomic_check_kms(g_crtc, &st_b, &kms) == 0);
+        nv_rs_crtc_atomic_flush(g_crtc, &st_b);
+        assert(g_commit_head_calls == 2U && g_last_trace_kind == NV_RS_FLIP_COMMIT && g_last_trace_rc == 0);
+        assert(nv_dev.crtcs[0].hw_scanout_fb == &cap_fbs[NV_RS_DRM_MAX_UNCERTAIN_FBS].base);
+        /* Drain Commit A's retiring entries without touching Commit B's active FB. */
+        g_skip_commit_planes = true;
+        nv_rs_atomic_commit_tail(&st);
+        nv_rs_atomic_commit_tail(&st_b);
+        g_skip_commit_planes = false;
+        for (j = 0U; j < NV_RS_DRM_MAX_UNCERTAIN_FBS; j++)
+            assert(cap_fbs[j].base.refcount == 0);
+        assert(count_uncertain_used(&nv_dev.crtcs[0]) == 0U);
+        assert(fb1.base.refcount == 0);
+        assert(cap_fbs[NV_RS_DRM_MAX_UNCERTAIN_FBS].base.refcount == 2);
+        cap_fbs[NV_RS_DRM_MAX_UNCERTAIN_FBS].base.refcount = 1;
+
+        /* 11. Inline slot saturation (NV_RS_DRM_UNCERTAIN_SLOTS == 32U):
+         * 16 retiring slots from Commit A + 16 newly timed-out active slots fill all 32 slots;
+         * a fresh FB is refused (-EBUSY) while need_nodes == 0 and disable stay admitted (0),
+         * and draining Commit A frees 16 slots so the fresh FB is admitted again. */
+        for (j = 0U; j < NV_RS_DRM_MAX_UNCERTAIN_FBS; j++) {{
+            cap_fbs[j].base.refcount = 1;
+            nv_dev.crtcs[0].uncertain_fbs[j].fb = &cap_fbs[j].base;
+            nv_dev.crtcs[0].uncertain_fbs[j].retire_commit = &st;
+        }}
+        g_commit_head_rc = -ETIMEDOUT;
+        for (j = 0U; j < NV_RS_DRM_MAX_UNCERTAIN_FBS; j++) {{
+            ps.fb = &sat_fbs[j].base;
+            st_b.cleanup_fbs[0] = &sat_fbs[j].base;
+            nv_rs_atomic_commit_tail(&st_b);
+        }}
+        st_b.cleanup_fbs[0] = NULL;
+        assert(count_uncertain_used(&nv_dev.crtcs[0]) == NV_RS_DRM_UNCERTAIN_SLOTS);
+        assert(count_uncertain_active(&nv_dev.crtcs[0]) == NV_RS_DRM_MAX_UNCERTAIN_FBS);
+        ps.fb = &fb2.base;
+        assert(nv_rs_crtc_atomic_check_kms(g_crtc, &st_b, &kms) == -EBUSY);
+        crtc_st_b.enable = false;
+        assert(nv_rs_crtc_atomic_check_kms(g_crtc, &st_b, &kms) == 0);
+        crtc_st_b.enable = true;
+        ps.fb = &cap_fbs[NV_RS_DRM_MAX_UNCERTAIN_FBS].base;
+        assert(nv_rs_crtc_atomic_check_kms(g_crtc, &st_b, &kms) == 0);
+        /* Stamp the 16 active sat_fbs retiring on st_b too: active == 0, used == 32! */
+        g_commit_head_rc = 0;
+        nv_rs_crtc_atomic_flush(g_crtc, &st_b);
+        assert(count_uncertain_active(&nv_dev.crtcs[0]) == 0U);
+        assert(count_uncertain_used(&nv_dev.crtcs[0]) == NV_RS_DRM_UNCERTAIN_SLOTS);
+        ps.fb = &fb2.base;
+        assert(nv_rs_crtc_atomic_check_kms(g_crtc, &st_b, &kms) == -EBUSY);
+        /* Drain Commit A's 16 retiring slots -> used drops to 16, fresh fb2 admitted again. */
+        g_skip_commit_planes = true;
+        nv_rs_atomic_commit_tail(&st);
+        g_skip_commit_planes = false;
+        assert(count_uncertain_used(&nv_dev.crtcs[0]) == NV_RS_DRM_MAX_UNCERTAIN_FBS);
+        assert(nv_rs_crtc_atomic_check_kms(g_crtc, &st_b, &kms) == 0);
+        /* Drain Commit B's 16 retiring slots cleanly. */
+        g_skip_commit_planes = true;
+        nv_rs_atomic_commit_tail(&st_b);
+        g_skip_commit_planes = false;
+        assert(count_uncertain_used(&nv_dev.crtcs[0]) == 0U);
+        for (j = 0U; j < NV_RS_DRM_MAX_UNCERTAIN_FBS; j++) {{
+            assert(cap_fbs[j].base.refcount == 0);
+            assert(sat_fbs[j].base.refcount == 0);
+        }}
+        cap_fbs[NV_RS_DRM_MAX_UNCERTAIN_FBS].base.refcount = 1;
+
+        /* 11b. Window-off (new_scanout_fb == NULL while hw_scanout_fb != NULL) needs 1
+         * retirement slot: refused at used_slots == 32, admitted at used_slots == 31. */
+        nv_dev.crtcs[0].hw_scanout_fb = &cap_fbs[NV_RS_DRM_MAX_UNCERTAIN_FBS].base;
+        for (j = 0U; j < NV_RS_DRM_MAX_UNCERTAIN_FBS; j++) {{
+            cap_fbs[j].base.refcount = 1;
+            sat_fbs[j].base.refcount = 1;
+            nv_dev.crtcs[0].uncertain_fbs[j].fb = &cap_fbs[j].base;
+            nv_dev.crtcs[0].uncertain_fbs[j].retire_commit = &st;
+            nv_dev.crtcs[0].uncertain_fbs[NV_RS_DRM_MAX_UNCERTAIN_FBS + j].fb = &sat_fbs[j].base;
+            nv_dev.crtcs[0].uncertain_fbs[NV_RS_DRM_MAX_UNCERTAIN_FBS + j].retire_commit = &st_b;
+        }}
+        ps.fb = NULL;
+        assert(nv_rs_crtc_atomic_check_kms(g_crtc, &st_b, &kms) == -EBUSY);
+        nv_dev.crtcs[0].uncertain_fbs[0].fb = NULL;
+        nv_dev.crtcs[0].uncertain_fbs[0].retire_commit = NULL;
+        assert(nv_rs_crtc_atomic_check_kms(g_crtc, &st_b, &kms) == 0);
+        memset(nv_dev.crtcs[0].uncertain_fbs, 0, sizeof(nv_dev.crtcs[0].uncertain_fbs));
+        for (j = 0U; j < NV_RS_DRM_MAX_UNCERTAIN_FBS; j++) {{
+            cap_fbs[j].base.refcount = 0;
+            sat_fbs[j].base.refcount = 0;
+        }}
+
+        nv_rs_crtc_atomic_disable(g_crtc, &st);
+        assert(g_srcu_depth == 0);
+        assert(nv_dev.crtcs[0].hw_scanout_fb == NULL && cap_fbs[NV_RS_DRM_MAX_UNCERTAIN_FBS].base.refcount == 0);
+    }}
+
+    /* 12. nv_rs_crtc_destroy drains remaining FBs and uncertain_fbs before drm_crtc_cleanup. */
+    nv_dev.kms_dev = &kms;
+    fb2.base.refcount = 1;
+    fb3.base.refcount = 1;
+    ps.fb = &fb3.base; cs.fb = NULL;
+    st.cleanup_fbs[0] = &fb3.base; st.cleanup_fbs[1] = NULL;
+    nv_dev.crtcs[0].hw_scanout_fb = &fb2.base;
+    g_commit_head_rc = -ETIMEDOUT;
+    nv_rs_atomic_commit_tail(&st);
+    assert(fb3.base.refcount == 1 && count_uncertain_used(&nv_dev.crtcs[0]) == 1U);
+    nv_rs_crtc_destroy(g_crtc);
+    assert(fb2.base.refcount == 0 && fb3.base.refcount == 0);
+    assert(g_crtc_cleanup_calls == 1U && g_warn_count == 0U);
+    assert(commit_a.refcount == 1 && commit_b.refcount == 1);
+
+    /* 13. Option 2B safety: g_commit_hw_done_hook drops the state's ref on commit_a
+     * and poisons st.crtc_states[0] during commit_hw_done(); nv_rs_atomic_commit_tail()
+     * must not dereference new_crtc_state afterward, keeps commit_a alive through
+     * wait_for_flip_done(), retires uncertain_fbs, and balances commit_a.refcount (1->2->1->0). */
+    fb1.base.refcount = 1;
+    fb2.base.refcount = 1;
+    nv_dev.crtcs[0].hw_scanout_fb = &fb1.base;
+    ps.fb = &fb2.base;
+    cs.fb = NULL;
+    st.cleanup_fbs[0] = NULL;
+    st.cleanup_fbs[1] = NULL;
+    st.crtc_states[0] = &crtc_st;
+    crtc_st.commit = &commit_a;
+    commit_a.flip_done.done = true;
+    commit_a.refcount = 1;
+    g_commit_head_rc = 0;
+    g_hw_done_drop_commit = &commit_a;
+    g_hw_done_poison_idx = 0U;
+    g_wait_saw_commit_alive = false;
+    g_commit_hw_done_hook = hw_done_drop_and_poison;
+    g_wait_for_flip_hook = wait_verify_commit_alive;
+    nv_rs_atomic_commit_tail(&st);
+    g_forbid_get_new_crtc_state = false;
+    g_hw_done_drop_commit = NULL;
+    st.crtc_states[0] = &crtc_st;
+    assert(g_wait_saw_commit_alive);
+    assert(commit_a.refcount == 0);
+    assert(fb1.base.refcount == 0 && count_uncertain_used(&nv_dev.crtcs[0]) == 0U);
+    assert(nv_dev.crtcs[0].hw_scanout_fb == &fb2.base && fb2.base.refcount == 2);
+    fb2.base.refcount = 1;
+    nv_rs_crtc_atomic_disable(g_crtc, &st);
+    assert(fb2.base.refcount == 0);
+
+    /* 14. boot != 0 CRTC-index vs hardware-head-index decoupling:
+     * num_heads = 2, crtcs[1].base.index = 0, crtcs[0].base.index = 1.
+     * nv_rs_atomic_commit_tail() must match each hardware head i to its own commits[i]
+     * via drm_crtc_index and retire/drain only the matching CRTC's uncertain_fbs. */
+    nv_dev.num_heads = 2U;
+    nv_dev.crtcs[0].head = 0U;
+    nv_dev.crtcs[0].base.dev = &drm_dev;
+    nv_dev.crtcs[0].base.index = 1U;
+    nv_dev.crtcs[1].head = 1U;
+    nv_dev.crtcs[1].base.dev = &drm_dev;
+    nv_dev.crtcs[1].base.index = 0U;
+    commit_a.refcount = 1;
+    commit_a.flip_done.done = true;
+    commit_b.refcount = 1;
+    commit_b.flip_done.done = false;
+    crtc_st.commit = &commit_a;
+    crtc_st_b.commit = &commit_b;
+    fb1.base.refcount = 1;
+    fb2.base.refcount = 1;
+    nv_dev.crtcs[1].uncertain_fbs[0].fb = &fb1.base;
+    nv_dev.crtcs[1].uncertain_fbs[0].retire_commit = &st;
+    nv_dev.crtcs[0].uncertain_fbs[0].fb = &fb2.base;
+    nv_dev.crtcs[0].uncertain_fbs[0].retire_commit = &st;
+    st.crtc_states[0] = &crtc_st;
+    st.crtc_states[1] = &crtc_st_b;
+    g_skip_commit_planes = true;
+    nv_rs_atomic_commit_tail(&st);
+    g_skip_commit_planes = false;
+    assert(fb1.base.refcount == 0 && count_uncertain_used(&nv_dev.crtcs[1]) == 0U);
+    assert(fb2.base.refcount == 1 && count_uncertain_used(&nv_dev.crtcs[0]) == 1U);
+    assert(count_uncertain_active(&nv_dev.crtcs[0]) == 1U);
+    assert(commit_a.refcount == 1 && commit_b.refcount == 1);
+
+    /* Partial commit targeting only crtcs[1] (index 0) drains crtcs[1] without
+     * touching crtcs[0] (index 1, in_commit == false). */
+    fb3.base.refcount = 1;
+    fb4.base.refcount = 1;
+    nv_dev.crtcs[1].uncertain_fbs[0].fb = &fb4.base;
+    nv_dev.crtcs[1].uncertain_fbs[0].retire_commit = &st_b;
+    nv_dev.crtcs[0].uncertain_fbs[1].fb = &fb3.base;
+    nv_dev.crtcs[0].uncertain_fbs[1].retire_commit = &st_b;
+    st_b.crtc_states[0] = &crtc_st;
+    st_b.crtc_states[1] = NULL;
+    g_skip_commit_planes = true;
+    nv_rs_atomic_commit_tail(&st_b);
+    g_skip_commit_planes = false;
+    assert(fb4.base.refcount == 0 && count_uncertain_used(&nv_dev.crtcs[1]) == 0U);
+    assert(fb2.base.refcount == 1 && fb3.base.refcount == 1);
+    assert(count_uncertain_used(&nv_dev.crtcs[0]) == 2U);
+    assert(nv_dev.crtcs[0].uncertain_fbs[1].retire_commit == &st_b);
+
+    /* Confirming crtcs[0] (index 1) flushes active fb2 onto st_b and drains both fb2 and fb3. */
+    ps.fb = NULL;
+    cs.fb = NULL;
+    commit_b.flip_done.done = true;
+    st_b.crtc_states[0] = NULL;
+    st_b.crtc_states[1] = &crtc_st_b;
+    g_commit_head_rc = 0;
+    nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st_b);
+    assert(has_retiring_fb(&nv_dev.crtcs[0], &fb2.base, &st_b));
+    assert(has_retiring_fb(&nv_dev.crtcs[0], &fb3.base, &st_b));
+    g_skip_commit_planes = true;
+    nv_rs_atomic_commit_tail(&st_b);
+    g_skip_commit_planes = false;
+    assert(fb2.base.refcount == 0 && fb3.base.refcount == 0);
+    assert(count_uncertain_used(&nv_dev.crtcs[0]) == 0U);
+    assert(commit_a.refcount == 1 && commit_b.refcount == 1);
+    assert(g_warn_count == 0U);
+    return 0;
+}}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "probe"
+            subprocess.run(
+                [*cc_cmd(), "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                input=harness,
+                text=True,
+                check=True,
+            )
+            self._run_probe(
+                exe,
+                "drm_hw_fb_retained_on_sor_veto_and_released_after_flip_or_teardown",
+                cwd=tmp,
+            )
+
+    def test_kms_commit_head_preserves_detach_and_window_etimedout(self):
+        source = MODESET_SOURCE.read_text(encoding="utf-8")
+        commit_head_fn = extract_function(source, "static int kms_commit_head(")
+        harness = f"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+
+#define __iomem
+#ifndef ETIMEDOUT
+#define ETIMEDOUT 110
+#endif
+#define NV_RS_KMS_MAX_HEADS 4U
+#define kms_fail(rc, fmt, ...) (rc)
+
+struct mutex {{ int held; }};
+static void mutex_lock(struct mutex *m) {{ assert(m->held == 0); m->held = 1; }}
+static void mutex_unlock(struct mutex *m) {{ assert(m->held == 1); m->held = 0; }}
+static struct mutex nv_rs_kms_lock;
+
+struct nv_rs_kms_mode_timings {{ u32 pixel_clock_khz, hdisplay; }};
+struct nv_rs_kms_head_state {{
+    u8 active;
+    u32 dpy_id;
+    u64 flip_seq;
+    bool hw_win_off, hw_win_off_unconfirmed;
+    struct nv_rs_kms_mode_timings mode;
+}};
+struct nv_rs_kms_device {{
+    struct mutex commit_lock;
+    u32 h_client, num_heads;
+    u32 win_put[NV_RS_KMS_MAX_HEADS];
+    struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
+}};
+struct nv_rs_kms_head_commit {{
+    u32 head, dpy_id;
+    u8 enable;
+    struct nv_rs_kms_mode_timings mode;
+}};
+
+static int g_hw_commit_rc = 0;
+static bool g_set_wait_ctrl = false;
+static bool g_wait_idle_ok = true;
+static u32 g_wait_idle_calls = 0U;
+static int g_dummy_ctrl = 0;
+
+static void kms_dp_adopt_retained_cleanups_locked(struct nv_rs_kms_device *d) {{ (void)d; }}
+static void kms_virtual_set_period(struct nv_rs_kms_head_state *hs) {{ (void)hs; }}
+static void kms_vblank_sem_start(struct nv_rs_kms_head_state *hs) {{ (void)hs; }}
+static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
+                              const struct nv_rs_kms_head_commit *commit,
+                              void __iomem **out_wait_win_ctrl,
+                              u32 *out_wait_win_put) {{
+    (void)commit;
+    if (g_set_wait_ctrl && out_wait_win_ctrl && out_wait_win_put) {{
+        *out_wait_win_ctrl = &g_dummy_ctrl;
+        *out_wait_win_put = dev->win_put[commit->head];
+    }}
+    return g_hw_commit_rc;
+}}
+static bool nvdisp_pb_wait_idle(void __iomem *ctrl, u32 put) {{
+    (void)ctrl; (void)put;
+    g_wait_idle_calls++;
+    return g_wait_idle_ok;
+}}
+static bool nvdisp_win_wait_off(struct nv_rs_kms_device *d, void __iomem *ctrl) {{
+    (void)d; (void)ctrl;
+    return true;
+}}
+
+{commit_head_fn}
+
+int main(void) {{
+    struct nv_rs_kms_device dev;
+    struct nv_rs_kms_head_commit c;
+
+    memset(&dev, 0, sizeof(dev));
+    memset(&c, 0, sizeof(c));
+    dev.num_heads = 1U;
+    c.head = 0U;
+    c.enable = 1U;
+    c.dpy_id = 0x2000U;
+
+    /* 1. -ETIMEDOUT from kms_hw_commit_head (SD-57 detach/quiesce timeout) is preserved
+     * and does not wait on window channel or advance flip_seq. */
+    g_hw_commit_rc = -ETIMEDOUT;
+    g_set_wait_ctrl = true;
+    g_wait_idle_calls = 0U;
+    assert(kms_commit_head(&dev, &c) == -ETIMEDOUT);
+    assert(g_wait_idle_calls == 0U && dev.heads[0].flip_seq == 0ULL);
+    assert(dev.commit_lock.held == 0 && nv_rs_kms_lock.held == 0);
+
+    /* 2. Pre-submission -EBUSY / -EIO / -EINVAL preserved. */
+    g_hw_commit_rc = -EBUSY;
+    assert(kms_commit_head(&dev, &c) == -EBUSY);
+    g_hw_commit_rc = -EIO;
+    assert(kms_commit_head(&dev, &c) == -EIO);
+    g_hw_commit_rc = -EINVAL;
+    assert(kms_commit_head(&dev, &c) == -EINVAL);
+
+    /* 3. Post-submission wait failure returns -ETIMEDOUT. */
+    g_hw_commit_rc = 0;
+    g_set_wait_ctrl = true;
+    g_wait_idle_ok = false;
+    assert(kms_commit_head(&dev, &c) == -ETIMEDOUT);
+    assert(g_wait_idle_calls == 1U && dev.heads[0].flip_seq == 1ULL);
+    assert(dev.commit_lock.held == 0 && nv_rs_kms_lock.held == 0);
+    return 0;
+}}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "probe"
+            subprocess.run(
+                [*cc_cmd(), "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                input=harness,
+                text=True,
+                check=True,
+            )
+            self._run_probe(
+                exe,
+                "kms_commit_head_preserves_detach_and_window_etimedout",
+                cwd=tmp,
+            )
 
 
 if __name__ == "__main__":
